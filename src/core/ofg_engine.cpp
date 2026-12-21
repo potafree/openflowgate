@@ -2,6 +2,13 @@
 #include "core/proc_cache.h"
 #include "core/win32_transport.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -460,6 +467,11 @@ ofg_status_t OFG_CC ofg_session_open(const ofg_session_opts_t* opts,
     cfg.verdict_timeout_ms = opts->verdict_timeout_ms;
     cfg.local_tcp_v4_port = opts->local_tcp_v4_port;
     cfg.local_tcp_v6_port = opts->local_tcp_v6_port;
+#if defined(_WIN32)
+    /* Always exempt the session-owning process so its outbound sockets never loop back */
+    cfg.exempt_pid_count = 1;
+    cfg.exempt_pids[0].pid = static_cast<uint32_t>(GetCurrentProcessId());
+#endif
 
     bool is_mock = (opts->flags & OFG_SESSION_FLAG_MOCK) != 0;
     if (!is_mock) {

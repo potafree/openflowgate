@@ -144,6 +144,21 @@ static VOID CompleteSinglePending(
                 rctx->endpoint_id = entry->endpoint_id;
                 rctx->pid = entry->pid;
                 rctx->ip_family = entry->ip_family;
+                if (entry->ip_family == AF_INET) {
+                    const SOCKADDR_IN* rsin = (const SOCKADDR_IN*)entry->remote_addr;
+                    const SOCKADDR_IN* lsin = (const SOCKADDR_IN*)entry->local_addr;
+                    RtlCopyMemory(rctx->orig_dst_ip, &rsin->sin_addr, 4);
+                    rctx->orig_dst_port = RtlUshortByteSwap(rsin->sin_port);
+                    RtlCopyMemory(rctx->orig_local_ip, &lsin->sin_addr, 4);
+                    rctx->orig_local_port = RtlUshortByteSwap(lsin->sin_port);
+                } else {
+                    const SOCKADDR_IN6* rsin6 = (const SOCKADDR_IN6*)entry->remote_addr;
+                    const SOCKADDR_IN6* lsin6 = (const SOCKADDR_IN6*)entry->local_addr;
+                    RtlCopyMemory(rctx->orig_dst_ip, &rsin6->sin6_addr, 16);
+                    rctx->orig_dst_port = RtlUshortByteSwap(rsin6->sin6_port);
+                    RtlCopyMemory(rctx->orig_local_ip, &lsin6->sin6_addr, 16);
+                    rctx->orig_local_port = RtlUshortByteSwap(lsin6->sin6_port);
+                }
                 OfgProcLookupBasename(entry->pid, rctx->proc_basename, &rctx->proc_create_time);
                 conn_req->localRedirectContext = rctx;
                 conn_req->localRedirectContextSize = sizeof(OFG_REDIRECT_CONTEXT);
@@ -226,7 +241,7 @@ VOID NTAPI OfgClassifyConnectRedirect(
     if (FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID)) {
         pid = (uint32_t)inMetaValues->processId;
     }
-    if (OfgIsExemptPid(pid)) {
+    if (pid == 0 || pid == 4 || OfgIsExemptPid(pid)) {
         classifyOut->actionType = FWP_ACTION_PERMIT;
         return;
     }
@@ -249,6 +264,17 @@ VOID NTAPI OfgClassifyConnectRedirect(
     if (proto != IPPROTO_TCP) {
         classifyOut->actionType = FWP_ACTION_PERMIT;
         return;
+    }
+
+    /* Fast-PERMIT traffic already targeting our own local proxy port on loopback */
+    if (is_v4) {
+        UINT32 dst_ip = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_REMOTE_ADDRESS].value.uint32;
+        UINT16 dst_port = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_REMOTE_PORT].value.uint16;
+        if ((dst_ip >> 24) == 127U && g_Ofg.session_cfg.local_tcp_v4_port != 0 &&
+            dst_port == g_Ofg.session_cfg.local_tcp_v4_port) {
+            classifyOut->actionType = FWP_ACTION_PERMIT;
+            return;
+        }
     }
 
     if (InterlockedCompareExchange(&g_Ofg.pending_count, 0, 0) >= OFG_MAX_PENDING) {

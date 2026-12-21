@@ -96,9 +96,11 @@ target_link_libraries(ofg_bench PRIVATE ofg_core ws2_32 psapi)
 # Tier-B real kernel WFP driver verification suite (runs inside isolated Test-Signing VM)
 add_executable(ofg_tier_b_kernel_test
     tests/tier_b_kernel_test.cpp
+    src/core/iocp_proxy.cpp
 )
 target_include_directories(ofg_tier_b_kernel_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(ofg_tier_b_kernel_test PRIVATE ofg ws2_32)
 
