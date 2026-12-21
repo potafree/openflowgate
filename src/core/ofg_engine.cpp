@@ -1,7 +1,9 @@
 #include "core/mock_driver.h"
+#include "core/win32_transport.h"
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 
 namespace ofg {
 
@@ -411,6 +413,7 @@ struct ofg_engine_s {
     bool use_mock = false;
     ofg_callbacks_t cbs{};
     void* user_data = nullptr;
+    std::unique_ptr<ofg::Win32KernelTransport> win32_transport;
 };
 
 extern "C" {
@@ -448,12 +451,6 @@ ofg_status_t OFG_CC ofg_session_open(const ofg_session_opts_t* opts,
     if (!opts || !out_h) return OFG_ERR_INVALID_ARG;
     if (opts->abi_version != OFG_ABI_VERSION) return OFG_ERR_VERSION_MISMATCH;
 
-    bool is_mock = (opts->flags & OFG_SESSION_FLAG_MOCK) != 0;
-    if (!is_mock) {
-        // Real kernel device \\.\OpenFlowGate is only attached in Tier-B / production
-        return OFG_ERR_DRIVER_UNAVAILABLE;
-    }
-
     OFG_SESSION_CONFIG cfg{};
     cfg.abi_version = opts->abi_version;
     cfg.mode_flags = opts->flags;
@@ -462,6 +459,26 @@ ofg_status_t OFG_CC ofg_session_open(const ofg_session_opts_t* opts,
     cfg.verdict_timeout_ms = opts->verdict_timeout_ms;
     cfg.local_tcp_v4_port = opts->local_tcp_v4_port;
     cfg.local_tcp_v6_port = opts->local_tcp_v6_port;
+
+    bool is_mock = (opts->flags & OFG_SESSION_FLAG_MOCK) != 0;
+    if (!is_mock) {
+#if defined(_WIN32)
+        auto transport = std::make_unique<ofg::Win32KernelTransport>();
+        ofg_callbacks_t cb_copy{};
+        if (cbs) cb_copy = *cbs;
+        ofg_status_t st = transport->open(cfg, cb_copy, user_data);
+        if (st != OFG_OK) return st;
+        auto* eng = new ofg_engine_s();
+        eng->use_mock = false;
+        eng->cbs = cb_copy;
+        eng->user_data = user_data;
+        eng->win32_transport = std::move(transport);
+        *out_h = eng;
+        return OFG_OK;
+#else
+        return OFG_ERR_DRIVER_UNAVAILABLE;
+#endif
+    }
 
     ofg_status_t st = ofg::global_mock_driver().session_start(cfg, 1000);
     if (st != OFG_OK) return st;
@@ -479,11 +496,13 @@ ofg_status_t OFG_CC ofg_session_open(const ofg_session_opts_t* opts,
 
 ofg_status_t OFG_CC ofg_session_close(ofg_handle_t h) {
     if (!h) return OFG_ERR_INVALID_ARG;
-    if (h->cbs.on_thread_end) {
-        h->cbs.on_thread_end(h->user_data);
-    }
     if (h->use_mock) {
+        if (h->cbs.on_thread_end) {
+            h->cbs.on_thread_end(h->user_data);
+        }
         ofg::global_mock_driver().session_stop();
+    } else if (h->win32_transport) {
+        h->win32_transport->close();
     }
     delete h;
     return OFG_OK;
@@ -511,6 +530,9 @@ ofg_status_t OFG_CC ofg_rules_clear(ofg_handle_t h) {
 
 ofg_status_t OFG_CC ofg_verdict_submit(ofg_handle_t h, uint64_t classify_id, const ofg_verdict_t* verdict) {
     if (!h || !verdict) return OFG_ERR_INVALID_ARG;
+    if (!h->use_mock && h->win32_transport) {
+        return h->win32_transport->submit_verdict(classify_id, *verdict);
+    }
     return ofg::global_mock_driver().submit_verdict(classify_id, *verdict);
 }
 
@@ -549,6 +571,9 @@ ofg_status_t OFG_CC ofg_process_query_path_w(ofg_handle_t h,
                                              uint16_t* out_utf16_buf,
                                              uint32_t buf_chars) {
     if (!h || !out_utf16_buf || buf_chars == 0) return OFG_ERR_INVALID_ARG;
+    if (!h->use_mock && h->win32_transport) {
+        return h->win32_transport->query_process_path(pid, out_utf16_buf, buf_chars);
+    }
     auto path = ofg::global_mock_driver().query_process_path(pid);
     if (!path) return OFG_ERR_ENDPOINT_NOT_FOUND;
     size_t n = std::min<size_t>(path->size(), static_cast<size_t>(buf_chars - 1));

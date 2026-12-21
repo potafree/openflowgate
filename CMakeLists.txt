@@ -13,6 +13,7 @@ endif()
 
 add_library(ofg_core STATIC
     src/core/ofg_engine.cpp
+    src/core/win32_transport.cpp
 )
 target_include_directories(ofg_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -26,6 +27,7 @@ endif()
 # Shared unified C ABI library (ofg.dll)
 add_library(ofg SHARED
     src/core/ofg_engine.cpp
+    src/core/win32_transport.cpp
     src/core/ofg_dll_exports.cpp
 )
 target_include_directories(ofg PUBLIC
