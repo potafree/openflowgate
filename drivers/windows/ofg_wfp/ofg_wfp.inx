@@ -1,0 +1,44 @@
+; OpenFlowGate non-PnP KMDF WFP Callout Driver INF template (x64 / ARM64)
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = WFPCALLOUTS
+ClassGuid   = {57465043-616C-6C6F-7574-5F636C617373}
+Provider    = %ProviderName%
+CatalogFile = ofg_wfp.cat
+DriverVer   = 12/21/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+ofg_wfp.sys = 1
+
+[DefaultInstall.NTamd64]
+CopyFiles = @ofg_wfp.sys
+
+[DefaultInstall.NTamd64.Services]
+AddService = ofg_wfp,,OfgWfpService
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+
+[DefaultUninstall.NTamd64.Services]
+DelService = ofg_wfp,0x200
+
+[OfgWfpService]
+DisplayName   = %ServiceName%
+Description   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ofg_wfp.sys
+
+[Strings]
+ProviderName = "potafree LLC"
+DiskName     = "OpenFlowGate Driver Disk"
+ServiceName  = "OpenFlowGate WFP Driver"
+ServiceDesc  = "Clean-room WFP per-app split tunneling driver"
