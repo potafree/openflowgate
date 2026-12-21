@@ -284,17 +284,24 @@ struct IocpProxyEngine::Impl {
         ioctlsocket(s, FIONBIO, &nb);
     }
 
+    enum class SlabSendResult : uint8_t {
+        PendingInIocp,
+        FlushedSync,
+        SessionClosedAndReleased,
+    };
+
     void close_session_sockets(TcpSession* s) {
         if (s->closing.exchange(true, std::memory_order_acq_rel)) return;
+        // P0-IOCP-02: NEVER closesocket() here while another worker thread may still
+        // hold the raw SOCKET value! Only shutdown() + CancelIoEx(); actual closesocket()
+        // runs strictly inside release_op_ref() once pending_ops reaches 0.
         if (s->client_sock != INVALID_SOCKET) {
+            shutdown(s->client_sock, SD_BOTH);
             CancelIoEx(reinterpret_cast<HANDLE>(s->client_sock), nullptr);
-            closesocket(s->client_sock);
-            s->client_sock = INVALID_SOCKET;
         }
         if (s->upstream_sock != INVALID_SOCKET) {
+            shutdown(s->upstream_sock, SD_BOTH);
             CancelIoEx(reinterpret_cast<HANDLE>(s->upstream_sock), nullptr);
-            closesocket(s->upstream_sock);
-            s->upstream_sock = INVALID_SOCKET;
         }
     }
 
@@ -353,7 +360,9 @@ struct IocpProxyEngine::Impl {
     }
 
     // Post async overlapped WSASend for a backpressured slab. Caller owns 1 pending_ops ref.
-    void post_slab_send(TcpSession* s, bool c2u, uint8_t* slab, uint32_t offset, uint32_t total) {
+    // P0-IOCP-01: returns explicit SlabSendResult so caller NEVER touches `s` or `op`
+    // after PendingInIocp or SessionClosedAndReleased (prevents Heap UAF!).
+    SlabSendResult post_slab_send(TcpSession* s, bool c2u, uint8_t* slab, uint32_t offset, uint32_t total) {
         IoOp& op = c2u ? s->c2u_op : s->u2c_op;
         SOCKET dst = c2u ? s->upstream_sock : s->client_sock;
         bool dst_skip = c2u ? s->upstream_skip_iocp : s->client_skip_iocp;
@@ -365,7 +374,7 @@ struct IocpProxyEngine::Impl {
                 slab_pool.release(op.leased_slab);
                 op.leased_slab = nullptr;
                 release_op_ref(s);
-                return;
+                return SlabSendResult::SessionClosedAndReleased;
             }
             std::memset(&op.ov, 0, sizeof(OVERLAPPED));
             op.kind = send_kind;
@@ -378,28 +387,27 @@ struct IocpProxyEngine::Impl {
             int rc = WSASend(dst, &op.wsa, 1, &transferred, 0, &op.ov, nullptr);
             if (rc == SOCKET_ERROR) {
                 if (WSAGetLastError() == WSA_IO_PENDING) {
-                    return; // IOCP owns pending_ops ref + leased_slab
+                    return SlabSendResult::PendingInIocp;
                 }
                 slab_pool.release(op.leased_slab);
                 op.leased_slab = nullptr;
                 close_session_sockets(s);
                 release_op_ref(s);
-                return;
+                return SlabSendResult::SessionClosedAndReleased;
             }
-            if (!dst_skip) return; // IOCP will deliver completion
+            if (!dst_skip) return SlabSendResult::PendingInIocp;
             if (transferred == 0) {
                 slab_pool.release(op.leased_slab);
                 op.leased_slab = nullptr;
                 close_session_sockets(s);
                 release_op_ref(s);
-                return;
+                return SlabSendResult::SessionClosedAndReleased;
             }
             offset += transferred;
             if (offset >= total) {
                 slab_pool.release(op.leased_slab);
                 op.leased_slab = nullptr;
-                // Slab fully flushed synchronously! Continue draining on scratch buffer.
-                return;
+                return SlabSendResult::FlushedSync;
             }
         }
     }
@@ -441,13 +449,11 @@ struct IocpProxyEngine::Impl {
                             return;
                         }
                         std::memcpy(slab, tls_scratch + sent, rem);
-                        post_slab_send(s, c2u, slab, 0, rem);
-                        if (op.leased_slab != nullptr) {
-                            // Overlapped WSASend is pending in IOCP (owns our pending_ops ref)
+                        auto sr = post_slab_send(s, c2u, slab, 0, rem);
+                        if (sr != SlabSendResult::FlushedSync) {
+                            // PendingInIocp or SessionClosedAndReleased: NEVER touch `s` or `op` again!
                             return;
                         }
-                        if (s->closing.load(std::memory_order_acquire)) return;
-                        // Flushed synchronously via dst_skip; continue draining
                         sent = n;
                         break;
                     }
@@ -595,11 +601,7 @@ struct IocpProxyEngine::Impl {
             return;
         }
 
-        auto* sess = new TcpSession();
-        sess->client_sock = accepted;
-        sess->upstream_sock = upstream;
-        sess->client_skip_iocp = client_skip;
-
+        std::vector<uint8_t> header_bytes;
         if (cfg.prepend_ofg_header) {
             RedirectMetadata meta{};
             bool got = false;
@@ -608,12 +610,27 @@ struct IocpProxyEngine::Impl {
             } else {
                 got = query_wfp_redirect_context(accepted, meta);
             }
-            if (got) {
-                uint8_t tmp[kOfgWireFixedBytes + kOfgWireMaxPathBytes];
-                size_t hlen = IocpProxyEngine::encode_ofg_wire_header(meta, tmp, sizeof(tmp));
-                if (hlen > 0) sess->header_buf.assign(tmp, tmp + hlen);
+            if (!got) {
+                // P0-SEC-01: reject non-WFP direct local connects when OFG header mode is required!
+                closesocket(upstream);
+                closesocket(accepted);
+                return;
             }
+            uint8_t tmp[kOfgWireFixedBytes + kOfgWireMaxPathBytes];
+            size_t hlen = IocpProxyEngine::encode_ofg_wire_header(meta, tmp, sizeof(tmp));
+            if (hlen == 0) {
+                closesocket(upstream);
+                closesocket(accepted);
+                return;
+            }
+            header_bytes.assign(tmp, tmp + hlen);
         }
+
+        auto* sess = new TcpSession();
+        sess->client_sock = accepted;
+        sess->upstream_sock = upstream;
+        sess->client_skip_iocp = client_skip;
+        sess->header_buf = std::move(header_bytes);
 
         {
             std::lock_guard<std::mutex> lk(sessions_mu);
@@ -693,8 +710,7 @@ struct IocpProxyEngine::Impl {
             }
             uint32_t next = op->offset + bytes;
             if (next < op->total) {
-                post_slab_send(s, true, op->leased_slab, next, op->total);
-                if (op->leased_slab == nullptr && !s->closing.load(std::memory_order_acquire)) {
+                if (post_slab_send(s, true, op->leased_slab, next, op->total) == SlabSendResult::FlushedSync) {
                     drain_and_arm_lane(s, true, tls_scratch);
                 }
             } else {
@@ -721,8 +737,7 @@ struct IocpProxyEngine::Impl {
             }
             uint32_t next = op->offset + bytes;
             if (next < op->total) {
-                post_slab_send(s, false, op->leased_slab, next, op->total);
-                if (op->leased_slab == nullptr && !s->closing.load(std::memory_order_acquire)) {
+                if (post_slab_send(s, false, op->leased_slab, next, op->total) == SlabSendResult::FlushedSync) {
                     drain_and_arm_lane(s, false, tls_scratch);
                 }
             } else {

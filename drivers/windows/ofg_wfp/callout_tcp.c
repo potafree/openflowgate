@@ -266,12 +266,24 @@ VOID NTAPI OfgClassifyConnectRedirect(
         return;
     }
 
-    /* Fast-PERMIT traffic already targeting our own local proxy port on loopback */
+    /* Fast-PERMIT traffic already targeting our own local proxy port on loopback (IPv4 & IPv6) */
     if (is_v4) {
         UINT32 dst_ip = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_REMOTE_ADDRESS].value.uint32;
         UINT16 dst_port = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_REMOTE_PORT].value.uint16;
         if ((dst_ip >> 24) == 127U && g_Ofg.session_cfg.local_tcp_v4_port != 0 &&
             dst_port == g_Ofg.session_cfg.local_tcp_v4_port) {
+            classifyOut->actionType = FWP_ACTION_PERMIT;
+            return;
+        }
+    } else {
+        const UINT8* dst_ip6 = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16;
+        UINT16 dst_port6 = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_REMOTE_PORT].value.uint16;
+        BOOLEAN is_v6_loopback = TRUE;
+        for (int b = 0; b < 15; ++b) {
+            if (dst_ip6[b] != 0) { is_v6_loopback = FALSE; break; }
+        }
+        if (is_v6_loopback && dst_ip6[15] == 1 && g_Ofg.session_cfg.local_tcp_v6_port != 0 &&
+            dst_port6 == g_Ofg.session_cfg.local_tcp_v6_port) {
             classifyOut->actionType = FWP_ACTION_PERMIT;
             return;
         }
@@ -356,6 +368,13 @@ VOID NTAPI OfgClassifyConnectRedirect(
 
     KLOCK_QUEUE_HANDLE lqh;
     KeAcquireInStackQueuedSpinLock(&g_Ofg.pend_lock, &lqh);
+    /* P0-WFP-01: re-verify ACTIVE under pend_lock so a concurrent Fail-Open/Stop
+     * can NEVER leave a freshly pended entry orphaned in pending_list! */
+    if (InterlockedCompareExchange(&g_Ofg.session_state, 0, 0) != OFG_STATE_ACTIVE) {
+        KeReleaseInStackQueuedSpinLock(&lqh);
+        CompleteSinglePending(entry, 0U, 0, NULL);
+        return;
+    }
     InsertTailList(&g_Ofg.pending_list, &entry->list_entry);
     InterlockedIncrement(&g_Ofg.pending_count);
     KeReleaseInStackQueuedSpinLock(&lqh);

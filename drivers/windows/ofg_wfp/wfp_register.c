@@ -162,26 +162,7 @@ fail_abort:
     return status;
 }
 
-static VOID NTAPI OfgBfeStateCallback(_Inout_ void* context, _In_ FWPM_SERVICE_STATE newState) {
-    if (newState == FWPM_SERVICE_RUNNING && context != NULL) {
-        (VOID)RegisterAllCallouts((PDEVICE_OBJECT)context);
-    }
-}
-
-NTSTATUS OfgWfpInit(_In_ PDEVICE_OBJECT wdm_device) {
-    if (FwpmBfeStateGet0() == FWPM_SERVICE_RUNNING) {
-        return RegisterAllCallouts(wdm_device);
-    }
-    return FwpmBfeStateSubscribeChanges0(
-        wdm_device, OfgBfeStateCallback, wdm_device, &g_Ofg.bfe_sub_handle);
-}
-
-VOID OfgWfpCleanup(VOID) {
-    if (g_Ofg.bfe_sub_handle != NULL) {
-        FwpmBfeStateUnsubscribeChanges0(g_Ofg.bfe_sub_handle);
-        g_Ofg.bfe_sub_handle = NULL;
-    }
-    /* Closing dynamic session atomically tears down all filters, callouts, sublayer & provider */
+static VOID TeardownWfpHandlesOnly(VOID) {
     if (g_Ofg.engine_handle != NULL) {
         FwpmEngineClose0(g_Ofg.engine_handle);
         g_Ofg.engine_handle = NULL;
@@ -201,6 +182,41 @@ VOID OfgWfpCleanup(VOID) {
             *(ids[i]) = 0;
         }
     }
+}
+
+static VOID NTAPI OfgBfeStateCallback(_Inout_ void* context, _In_ FWPM_SERVICE_STATE newState) {
+    if (newState == FWPM_SERVICE_STOP_PENDING) {
+        /* P0-WFP-02: release BFE session & callouts cleanly so BFE can stop/restart */
+        OfgTriggerFailOpen(FALSE);
+        TeardownWfpHandlesOnly();
+    } else if (newState == FWPM_SERVICE_RUNNING && context != NULL) {
+        (VOID)RegisterAllCallouts((PDEVICE_OBJECT)context);
+    }
+}
+
+NTSTATUS OfgWfpInit(_In_ PDEVICE_OBJECT wdm_device) {
+    /* P0-WFP-02: ALWAYS subscribe to BFE state changes even when BFE is already RUNNING */
+    NTSTATUS sub_st = FwpmBfeStateSubscribeChanges0(
+        wdm_device, OfgBfeStateCallback, wdm_device, &g_Ofg.bfe_sub_handle);
+    if (!NT_SUCCESS(sub_st)) {
+        return sub_st;
+    }
+    if (FwpmBfeStateGet0() == FWPM_SERVICE_RUNNING) {
+        NTSTATUS reg_st = RegisterAllCallouts(wdm_device);
+        if (!NT_SUCCESS(reg_st)) {
+            OfgWfpCleanup();
+            return reg_st;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID OfgWfpCleanup(VOID) {
+    if (g_Ofg.bfe_sub_handle != NULL) {
+        FwpmBfeStateUnsubscribeChanges0(g_Ofg.bfe_sub_handle);
+        g_Ofg.bfe_sub_handle = NULL;
+    }
+    TeardownWfpHandlesOnly();
 }
 
 #endif /* _KERNEL_MODE */

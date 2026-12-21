@@ -14,31 +14,36 @@ VOID OfgWatchdogTouch(VOID) {
 static VOID OfgEvtWatchdogTimer(_In_ WDFTIMER Timer) {
     UNREFERENCED_PARAMETER(Timer);
 
-    if (InterlockedCompareExchange(&g_Ofg.session_state, 0, 0) != OFG_STATE_ACTIVE) {
-        return;
-    }
-
     uint64_t now = (uint64_t)KeQueryInterruptTime();
-    uint64_t last = (uint64_t)InterlockedCompareExchange64(&g_Ofg.last_heartbeat_100ns, 0, 0);
-    uint32_t hb_ms = g_Ofg.session_cfg.heartbeat_timeout_ms;
-    if (hb_ms < OFG_HEARTBEAT_MIN_MS) hb_ms = OFG_HEARTBEAT_DEFAULT_MS;
-    if (hb_ms > OFG_HEARTBEAT_MAX_MS) hb_ms = OFG_HEARTBEAT_MAX_MS;
+    LONG state = InterlockedCompareExchange(&g_Ofg.session_state, 0, 0);
+    if (state == OFG_STATE_ACTIVE) {
+        uint64_t last = (uint64_t)InterlockedCompareExchange64(&g_Ofg.last_heartbeat_100ns, 0, 0);
+        uint32_t hb_ms = g_Ofg.session_cfg.heartbeat_timeout_ms;
+        if (hb_ms < OFG_HEARTBEAT_MIN_MS) hb_ms = OFG_HEARTBEAT_DEFAULT_MS;
+        if (hb_ms > OFG_HEARTBEAT_MAX_MS) hb_ms = OFG_HEARTBEAT_MAX_MS;
 
-    if (now > last && (now - last) > ((uint64_t)hb_ms * 10000ULL)) {
-        OfgTriggerFailOpen(TRUE);
+        if (now > last && (now - last) > ((uint64_t)hb_ms * 10000ULL)) {
+            OfgTriggerFailOpen(TRUE);
+            return;
+        }
+    }
+
+    /* P0-WFP-01: ALWAYS sweep pending_list whenever pending_count > 0, even in
+     * FAIL_OPEN/STANDBY state, so a race-window entry can NEVER hang in kernel! */
+    if (InterlockedCompareExchange(&g_Ofg.pending_count, 0, 0) == 0) {
         return;
     }
 
-    /* Auto-PERMIT any stalled individual pending classifies past deadline */
     LIST_ENTRY expired;
     InitializeListHead(&expired);
     KLOCK_QUEUE_HANDLE lqh;
     KeAcquireInStackQueuedSpinLock(&g_Ofg.pend_lock, &lqh);
+    BOOLEAN force_drain = (InterlockedCompareExchange(&g_Ofg.session_state, 0, 0) != OFG_STATE_ACTIVE);
     PLIST_ENTRY cur = g_Ofg.pending_list.Flink;
     while (cur != &g_Ofg.pending_list) {
         PLIST_ENTRY next = cur->Flink;
         OFG_PENDING_CLASSIFY* p = CONTAINING_RECORD(cur, OFG_PENDING_CLASSIFY, list_entry);
-        if (now >= p->deadline_100ns) {
+        if (force_drain || now >= p->deadline_100ns) {
             RemoveEntryList(cur);
             InterlockedDecrement(&g_Ofg.pending_count);
             InsertTailList(&expired, cur);

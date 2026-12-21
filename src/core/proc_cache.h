@@ -22,7 +22,7 @@ public:
     static constexpr size_t kNumSets = 256;
     static constexpr size_t kWays = 4;
     static constexpr size_t kNumStripes = 16;
-    static constexpr size_t kMaxPathChars = 260;
+    static constexpr size_t kMaxPathChars = 1024;
 
     struct Stats {
         uint64_t hits = 0;

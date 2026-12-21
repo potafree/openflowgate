@@ -29,7 +29,7 @@ struct CacheEntry {
     uint8_t  valid = 0;
     uint8_t  reserved = 0;
     uint64_t create_time_100ns = 0;
-    uint64_t last_use = 0;
+    std::atomic<uint64_t> last_use{0};
     uint16_t path_utf16[ProcPathCache::kMaxPathChars]{};
 };
 
@@ -78,10 +78,10 @@ bool ProcPathCache::lookup_exact(uint32_t pid, uint64_t create_time_100ns, uint1
     auto& lk = impl_->locks[idx & (kNumStripes - 1)];
 
     lk.lock_shared();
-    const auto& set = impl_->sets[idx];
+    auto& set = impl_->sets[idx];
     bool saw_same_pid_diff_ct = false;
     for (size_t w = 0; w < kWays; ++w) {
-        const auto& e = set.ways[w];
+        auto& e = set.ways[w];
         if (!e.valid || e.pid != pid) continue;
         if (e.create_time_100ns == create_time_100ns) {
             uint32_t copy_n = std::min<uint32_t>(e.path_len, buf_chars - 1);
@@ -89,6 +89,8 @@ bool ProcPathCache::lookup_exact(uint32_t pid, uint64_t create_time_100ns, uint1
                 std::memcpy(out_utf16, e.path_utf16, copy_n * sizeof(uint16_t));
             }
             out_utf16[copy_n] = 0;
+            // P1-CACHE-03: refresh LRU clock atomically on shared read hit!
+            e.last_use.store(impl_->clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
             lk.unlock_shared();
             impl_->hits.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -113,29 +115,35 @@ void ProcPathCache::insert(uint32_t pid, uint64_t create_time_100ns, const uint1
 
     lk.lock_exclusive();
     auto& set = impl_->sets[idx];
-    size_t victim = 0;
-    uint64_t oldest_use = UINT64_MAX;
+    // P1-CACHE-03: Pass 1 scans ALL ways for an existing entry with the same PID
+    // (guaranteeing 0 duplicate PID rows even if an earlier way was invalidated!).
+    size_t victim = kWays;
     for (size_t w = 0; w < kWays; ++w) {
-        auto& e = set.ways[w];
-        // Overwrite exact match OR stale entry for the same PID (PID reused by a newer process!)
-        if (e.valid && e.pid == pid) {
+        if (set.ways[w].valid && set.ways[w].pid == pid) {
             victim = w;
             break;
         }
-        if (!e.valid) {
-            victim = w;
-            break;
-        }
-        if (e.last_use < oldest_use) {
-            oldest_use = e.last_use;
-            victim = w;
+    }
+    if (victim == kWays) {
+        uint64_t oldest_use = UINT64_MAX;
+        victim = 0;
+        for (size_t w = 0; w < kWays; ++w) {
+            if (!set.ways[w].valid) {
+                victim = w;
+                break;
+            }
+            uint64_t lu = set.ways[w].last_use.load(std::memory_order_relaxed);
+            if (lu < oldest_use) {
+                oldest_use = lu;
+                victim = w;
+            }
         }
     }
     auto& dst = set.ways[victim];
     dst.pid = pid;
     dst.create_time_100ns = create_time_100ns;
     dst.path_len = clamped;
-    dst.last_use = tick;
+    dst.last_use.store(tick, std::memory_order_relaxed);
     dst.valid = 1;
     std::memcpy(dst.path_utf16, path_utf16, clamped * sizeof(uint16_t));
     dst.path_utf16[clamped] = 0;

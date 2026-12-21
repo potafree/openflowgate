@@ -174,6 +174,10 @@ BOOLEAN OfgProcQueryPath(_In_ uint32_t pid, _Out_ OFG_QUERY_PROC_RESP* out_resp)
 
 BOOLEAN OfgIsExemptPid(_In_ uint32_t pid) {
     BOOLEAN exempt = FALSE;
+    uint64_t live_ct = 0;
+    uint16_t dummy_name[64];
+    (VOID)OfgProcLookupBasename(pid, dummy_name, &live_ct);
+
     KLOCK_QUEUE_HANDLE lqh;
     KeAcquireInStackQueuedSpinLock(&g_Ofg.config_lock, &lqh);
     if (pid == g_Ofg.session_cfg.target_proxy_pid && pid != 0) {
@@ -183,8 +187,11 @@ BOOLEAN OfgIsExemptPid(_In_ uint32_t pid) {
         if (n > 16) n = 16;
         for (uint32_t i = 0; i < n; ++i) {
             if (g_Ofg.session_cfg.exempt_pids[i].pid == pid) {
-                exempt = TRUE;
-                break;
+                uint64_t want_ct = g_Ofg.session_cfg.exempt_pids[i].create_time_100ns;
+                if (want_ct == 0 || live_ct == 0 || want_ct == live_ct) {
+                    exempt = TRUE;
+                    break;
+                }
             }
         }
     }
