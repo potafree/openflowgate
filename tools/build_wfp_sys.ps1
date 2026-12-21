@@ -10,7 +10,8 @@ New-Item -ItemType Directory -Path $OutDir | Out-Null
 $KitRoot = 'C:\Program Files (x86)\Windows Kits\10'
 $IncVer = (Get-ChildItem "$KitRoot\Include" -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'km\fwpsk.h') } | Sort-Object Name -Descending | Select-Object -First 1).Name
 if (-not $IncVer) { throw "WDK km\fwpsk.h not found under $KitRoot\Include" }
-$KmdfVer = if (Test-Path "$KitRoot\Include\wdf\kmdf\1.33") { '1.33' } else {
+# Target KMDF 1.31 for universal compatibility across Windows 10 2004+ and all Windows 11 builds (22621/26100+)
+$KmdfVer = if (Test-Path "$KitRoot\Include\wdf\kmdf\1.31") { '1.31' } elseif (Test-Path "$KitRoot\Include\wdf\kmdf\1.15") { '1.15' } else {
     (Get-ChildItem "$KitRoot\Include\wdf\kmdf" -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
 }
 if (-not $KmdfVer) { throw "WDK KMDF headers not found under $KitRoot\Include\wdf\kmdf" }
@@ -37,7 +38,7 @@ foreach ($s in $srcList) {
     $srcPath = Join-Path $DrvDir $s
     $objPath = Join-Path $OutDir ($s -replace '\.c$', '.obj')
     $objs += "`"$objPath`""
-    $batLines += "cl.exe /nologo /c /kernel /std:c17 /W4 /WX /external:W0 /O2 /GS /guard:cf /Zp8 /D_AMD64_ /DAMD64 /D_WIN64 /DNDIS680=1 /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 /I`"$Root\include`" /I`"$DrvDir`" /external:I`"$incKm`" /external:I`"$incShared`" /external:I`"$incKmdf`" /Fo`"$objPath`" `"$srcPath`""
+    $batLines += "cl.exe /nologo /c /kernel /std:c17 /W4 /WX /external:W0 /O2 /GS /guard:cf /Zp8 /D_AMD64_ /DAMD64 /D_WIN64 /DNDIS680=1 /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=31 /DKMDF_MINIMUM_VERSION_REQUIRED=25 /I`"$Root\include`" /I`"$DrvDir`" /external:I`"$incKm`" /external:I`"$incShared`" /external:I`"$incKmdf`" /Fo`"$objPath`" `"$srcPath`""
     $batLines += 'if errorlevel 1 exit /b 1'
 }
 
