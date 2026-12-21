@@ -1,16 +1,19 @@
+#include "core/iocp_proxy.h"
 #include "core/mock_driver.h"
 #include "nfapi_compat/nfapi.h"
 #include "openflowgate/ofg_api.h"
 #include "windows/ofg_ioctl.h"
 
-#include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -25,6 +28,7 @@ void expect(bool cond, const char* expr, int line) {
 }
 
 #define EXPECT(x) expect(static_cast<bool>(x), #x, __LINE__)
+#define CHECK(x) EXPECT(x)
 
 void make_ipv4_sockaddr(uint8_t out[28], const char* ip, uint16_t port_host) {
     std::memset(out, 0, 28);
@@ -261,11 +265,243 @@ void test_nfapi_dll_exports_and_netch_dropin_flow() {
     std::cout << "[PASS] test_nfapi_dll_exports_and_netch_dropin_flow (26/26 IAT symbols verified)\n";
 }
 
+void test_native_iocp_tcp_udp_and_ofg_wire_header() {
+    WSADATA wsa{};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+
+    // 1. Local TCP echo server (runs in background accept thread strictly for test fixture)
+    SOCKET echo_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(echo_listen != INVALID_SOCKET);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    CHECK(bind(echo_listen, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+    CHECK(listen(echo_listen, SOMAXCONN) == 0);
+    int slen = sizeof(sa);
+    CHECK(getsockname(echo_listen, reinterpret_cast<sockaddr*>(&sa), &slen) == 0);
+    uint16_t tcp_echo_port = ntohs(sa.sin_port);
+
+    std::atomic<bool> stop_echo{false};
+    std::thread tcp_echo_thread([&]() {
+        std::vector<std::thread> handlers;
+        while (!stop_echo.load()) {
+            SOCKET c = accept(echo_listen, nullptr, nullptr);
+            if (c == INVALID_SOCKET) break;
+            handlers.emplace_back([c]() {
+                char buf[16384];
+                for (;;) {
+                    int n = recv(c, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    int sent = 0;
+                    while (sent < n) {
+                        int r = send(c, buf + sent, n - sent, 0);
+                        if (r <= 0) break;
+                        sent += r;
+                    }
+                }
+                closesocket(c);
+            });
+        }
+        for (auto& t : handlers) if (t.joinable()) t.join();
+    });
+
+    // 2. Local UDP echo server
+    SOCKET udp_echo = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(udp_echo != INVALID_SOCKET);
+    sockaddr_in usa{};
+    usa.sin_family = AF_INET;
+    usa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    usa.sin_port = 0;
+    CHECK(bind(udp_echo, reinterpret_cast<const sockaddr*>(&usa), sizeof(usa)) == 0);
+    int ulen = sizeof(usa);
+    CHECK(getsockname(udp_echo, reinterpret_cast<sockaddr*>(&usa), &ulen) == 0);
+    uint16_t udp_echo_port = ntohs(usa.sin_port);
+
+    std::thread udp_echo_thread([&]() {
+        char buf[4096];
+        while (!stop_echo.load()) {
+            sockaddr_in peer{};
+            int plen = sizeof(peer);
+            int n = recvfrom(udp_echo, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&peer), &plen);
+            if (n <= 0) break;
+            sendto(udp_echo, buf, n, 0, reinterpret_cast<const sockaddr*>(&peer), plen);
+        }
+    });
+
+    // 3. Start OpenFlowGate pure native 1-thread IOCP Proxy Engine
+    ofg::IocpProxyEngine engine;
+    ofg::IocpProxyConfig cfg{};
+    cfg.listen_host = "127.0.0.1";
+    cfg.tcp_listen_port = 0;
+    cfg.udp_listen_port = 0;
+    cfg.enable_udp = true;
+    cfg.upstream_host = "127.0.0.1";
+    cfg.upstream_tcp_port = tcp_echo_port;
+    cfg.upstream_udp_port = udp_echo_port;
+    cfg.worker_threads = 1;
+    cfg.accept_pool_size = 16;
+
+    std::string err;
+    CHECK(engine.start(cfg, &err));
+    CHECK(engine.bound_tcp_port() != 0);
+    CHECK(engine.bound_udp_port() != 0);
+
+    // 4. Fire 2 waves x 64 concurrent TCP clients (= 128 sessions, 8 MiB bidirectional) via 1 IOCP thread!
+    constexpr int kWaves = 2;
+    constexpr int kClients = 64;
+    constexpr size_t kPayloadBytes = 32u * 1024u;
+    std::atomic<int> ok_clients{0};
+    auto t0 = std::chrono::steady_clock::now();
+    for (int wave = 0; wave < kWaves; ++wave) {
+        std::vector<std::thread> clients;
+        clients.reserve(kClients);
+        for (int i = 0; i < kClients; ++i) {
+            clients.emplace_back([&, i, wave]() {
+                SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (s == INVALID_SOCKET) return;
+                sockaddr_in dst{};
+                dst.sin_family = AF_INET;
+                dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                dst.sin_port = htons(engine.bound_tcp_port());
+                if (connect(s, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0) {
+                    closesocket(s);
+                    return;
+                }
+                std::vector<uint8_t> tx(kPayloadBytes);
+                for (size_t k = 0; k < kPayloadBytes; ++k) tx[k] = static_cast<uint8_t>(((wave * 67 + i) * 31 + k) & 0xFF);
+                size_t sent = 0;
+                while (sent < tx.size()) {
+                    int r = send(s, reinterpret_cast<const char*>(tx.data() + sent), static_cast<int>(tx.size() - sent), 0);
+                    if (r <= 0) { closesocket(s); return; }
+                    sent += static_cast<size_t>(r);
+                }
+                shutdown(s, SD_SEND);
+                std::vector<uint8_t> rx;
+                rx.reserve(kPayloadBytes);
+                char buf[8192];
+                for (;;) {
+                    int r = recv(s, buf, sizeof(buf), 0);
+                    if (r <= 0) break;
+                    rx.insert(rx.end(), reinterpret_cast<uint8_t*>(buf), reinterpret_cast<uint8_t*>(buf) + r);
+                }
+                closesocket(s);
+                if (rx == tx) ok_clients.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& t : clients) t.join();
+        for (int wait = 0; wait < 40 && engine.stats().active_tcp_sessions > 0; ++wait) Sleep(5);
+    }
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    CHECK(ok_clients.load() == kWaves * kClients);
+
+    // 5. Send 16 UDP datagrams through the SAME 1-thread IOCP loop
+    SOCKET uc = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(uc != INVALID_SOCKET);
+    DWORD rcv_to = 2000;
+    setsockopt(uc, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
+    sockaddr_in udst{};
+    udst.sin_family = AF_INET;
+    udst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    udst.sin_port = htons(engine.bound_udp_port());
+    int udp_ok = 0;
+    for (int i = 0; i < 16; ++i) {
+        std::string msg = "ofg-iocp-udp-pkt-" + std::to_string(i);
+        sendto(uc, msg.data(), static_cast<int>(msg.size()), 0,
+               reinterpret_cast<const sockaddr*>(&udst), sizeof(udst));
+        char rbuf[256]{};
+        int r = recvfrom(uc, rbuf, sizeof(rbuf), 0, nullptr, nullptr);
+        if (r == static_cast<int>(msg.size()) && std::memcmp(rbuf, msg.data(), msg.size()) == 0) {
+            ++udp_ok;
+        }
+    }
+    closesocket(uc);
+    CHECK(udp_ok == 16);
+
+    // Wait briefly for final TCP session cleanup
+    for (int i = 0; i < 40 && engine.stats().active_tcp_sessions > 0; ++i) {
+        Sleep(10);
+    }
+    auto st = engine.stats();
+    CHECK(st.worker_threads == 1);
+    CHECK(st.total_tcp_sessions == static_cast<uint64_t>(kWaves * kClients));
+    CHECK(st.active_tcp_sessions == 0);
+    CHECK(st.total_tcp_bytes == static_cast<uint64_t>(kWaves * kClients) * kPayloadBytes * 2ULL);
+    CHECK(st.total_udp_packets >= 32);
+    CHECK(st.pool_alloc_hits >= static_cast<uint64_t>(kClients * 2));
+    engine.stop();
+
+    // 6. Verify OFG Redirect Frame v1 header injection on a fresh IOCP relay
+    ofg::IocpProxyEngine hdr_engine;
+    ofg::IocpProxyConfig hcfg{};
+    hcfg.listen_host = "127.0.0.1";
+    hcfg.upstream_host = "127.0.0.1";
+    hcfg.upstream_tcp_port = tcp_echo_port;
+    hcfg.worker_threads = 1;
+    hcfg.prepend_ofg_header = true;
+    hcfg.metadata_resolver = [](uintptr_t, ofg::RedirectMetadata& out) {
+        out.ip_family = 2;
+        out.orig_port = 443;
+        out.orig_ip[0] = 198; out.orig_ip[1] = 51; out.orig_ip[2] = 100; out.orig_ip[3] = 77;
+        out.pid = 4242;
+        out.process_path_utf8 = "C:\\Example\\browser.exe";
+        return true;
+    };
+    CHECK(hdr_engine.start(hcfg, &err));
+    {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(s != INVALID_SOCKET);
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons(hdr_engine.bound_tcp_port());
+        CHECK(connect(s, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) == 0);
+        const char* body = "PING";
+        CHECK(send(s, body, 4, 0) == 4);
+        shutdown(s, SD_SEND);
+        std::vector<uint8_t> rx;
+        char buf[512];
+        for (;;) {
+            int r = recv(s, buf, sizeof(buf), 0);
+            if (r <= 0) break;
+            rx.insert(rx.end(), reinterpret_cast<uint8_t*>(buf), reinterpret_cast<uint8_t*>(buf) + r);
+        }
+        closesocket(s);
+        std::string expected_path = "C:\\Example\\browser.exe";
+        CHECK(rx.size() == ofg::kOfgWireFixedBytes + expected_path.size() + 4);
+        uint32_t magic = static_cast<uint32_t>(rx[0]) | (static_cast<uint32_t>(rx[1]) << 8) |
+                         (static_cast<uint32_t>(rx[2]) << 16) | (static_cast<uint32_t>(rx[3]) << 24);
+        uint16_t port = static_cast<uint16_t>(rx[8]) | (static_cast<uint16_t>(rx[9]) << 8);
+        uint16_t plen = static_cast<uint16_t>(rx[10]) | (static_cast<uint16_t>(rx[11]) << 8);
+        CHECK(magic == ofg::kOfgWireMagic);
+        CHECK(port == 443);
+        CHECK(plen == expected_path.size());
+        CHECK(rx[16] == 198 && rx[17] == 51 && rx[18] == 100 && rx[19] == 77);
+        CHECK(std::string(reinterpret_cast<const char*>(rx.data() + 32), plen) == expected_path);
+        CHECK(std::string(reinterpret_cast<const char*>(rx.data() + 32 + plen), 4) == "PING");
+    }
+    hdr_engine.stop();
+
+    stop_echo.store(true);
+    closesocket(echo_listen);
+    closesocket(udp_echo);
+    tcp_echo_thread.join();
+    udp_echo_thread.join();
+    WSACleanup();
+
+    std::cout << "[PASS] test_native_iocp_tcp_udp_and_ofg_wire_header ("
+              << (kWaves * kClients) << " TCP sessions [2x64] + 16 UDP via 1 IOCP thread in "
+              << elapsed_ms << " ms, slab_hits=" << st.pool_alloc_hits
+              << ", slab_misses=" << st.pool_alloc_misses << ")\n";
+}
+
 } // namespace
 
 int main() {
     test_mock_driver_watchdog_and_fault_injection();
     test_nfapi_dll_exports_and_netch_dropin_flow();
+    test_native_iocp_tcp_udp_and_ofg_wire_header();
     if (g_failures > 0) {
         std::cerr << "FAILED: " << g_failures << " assertion(s)\n";
         return 1;

@@ -14,6 +14,7 @@ endif()
 add_library(ofg_core STATIC
     src/core/ofg_engine.cpp
     src/core/win32_transport.cpp
+    src/core/iocp_proxy.cpp
 )
 target_include_directories(ofg_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -28,6 +29,7 @@ endif()
 add_library(ofg SHARED
     src/core/ofg_engine.cpp
     src/core/win32_transport.cpp
+    src/core/iocp_proxy.cpp
     src/core/ofg_dll_exports.cpp
 )
 target_include_directories(ofg PUBLIC
@@ -51,12 +53,16 @@ if(WIN32)
     target_link_libraries(nfapi PRIVATE ws2_32 advapi32)
 endif()
 
-# Minimal privileged daemon skeleton (ofg_service.exe)
+# Minimal privileged daemon (ofg_service.exe) with native IOCP relay
 add_executable(ofg_service
     src/service/ofg_service.cpp
+    src/core/iocp_proxy.cpp
 )
-target_include_directories(ofg_service PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(ofg_service PRIVATE ofg)
+target_include_directories(ofg_service PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(ofg_service PRIVATE ofg ws2_32)
 
 # Pure C17 compile-time & runtime ABI layout verification
 add_executable(ofg_abi_c17_test
