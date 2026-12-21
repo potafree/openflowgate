@@ -88,7 +88,7 @@ typedef struct _OFG_SESSION_CONFIG {
     OFG_EXEMPT_PID exempt_pids[16];
 } OFG_SESSION_CONFIG;
 
-/* Fixed 208-byte context attached via FwpsApplyModifiedLayerData0 */
+/* Fixed 200-byte context attached via FwpsApplyModifiedLayerData0 (zero implicit padding) */
 typedef struct _OFG_REDIRECT_CONTEXT {
     uint32_t magic;
     uint32_t version;
@@ -100,6 +100,7 @@ typedef struct _OFG_REDIRECT_CONTEXT {
     uint8_t  orig_local_ip[16];
     uint16_t orig_local_port;
     uint16_t match_rule_id;
+    uint32_t reserved;
     uint64_t proc_create_time;
     uint16_t proc_basename[64];
 } OFG_REDIRECT_CONTEXT;

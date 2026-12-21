@@ -129,6 +129,16 @@ struct NetchSimState {
     uint8_t redirect_target[28]{};
     using FnDisableTcp = NF_STATUS (NFAPI_CC *)(ENDPOINT_ID);
     FnDisableTcp disable_tcp = nullptr;
+
+    void reset() {
+        thread_starts.store(0);
+        thread_ends.store(0);
+        tcp_reqs.store(0);
+        udp_creates.store(0);
+        udp_sends.store(0);
+        std::memset(redirect_target, 0, sizeof(redirect_target));
+        disable_tcp = nullptr;
+    }
 };
 
 NetchSimState g_netch;
@@ -188,7 +198,7 @@ void test_nfapi_dll_exports_and_netch_dropin_flow() {
 
     EXPECT(p_drv_type && p_drv_type() == DT_WFP);
 
-    g_netch = NetchSimState{};
+    g_netch.reset();
     make_ipv4_sockaddr(g_netch.redirect_target, "127.0.0.1", 10808);
     g_netch.disable_tcp = p_disable_tcp;
 

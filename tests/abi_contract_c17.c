@@ -28,8 +28,8 @@ _Static_assert(offsetof(NF_EventHandler, udpClosed)         == 11 * sizeof(void*
 _Static_assert(offsetof(NF_EventHandler, udpReceive)        == 12 * sizeof(void*), "slot 12");
 _Static_assert(offsetof(NF_EventHandler, udpSend)           == 13 * sizeof(void*), "slot 13");
 
-/* Verify kernel/user IOCTL shared context exact 208-byte size */
-_Static_assert(sizeof(OFG_REDIRECT_CONTEXT) == 208, "OFG_REDIRECT_CONTEXT must be exact 208 bytes");
+/* Verify kernel/user IOCTL shared context exact 200-byte zero-padding size */
+_Static_assert(sizeof(OFG_REDIRECT_CONTEXT) == 200, "OFG_REDIRECT_CONTEXT must be exact 200 bytes");
 
 int main(void) {
     printf("[PASS] ofg_abi_c17_test (NF_RULE=%zu, NF_TCP=%zu, NF_UDP=%zu, NF_EventHandler=%zu, OFG_REDIRECT_CONTEXT=%zu)\n",
