@@ -8,6 +8,7 @@
  *   - All classifyFn / WDFTIMER paths are DISPATCH_LEVEL safe
  */
 
+#include "openflowgate/ofg_version.h"
 #include "windows/ofg_ioctl.h"
 
 #ifdef _KERNEL_MODE

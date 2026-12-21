@@ -10,7 +10,9 @@ New-Item -ItemType Directory -Path $OutDir | Out-Null
 $KitRoot = 'C:\Program Files (x86)\Windows Kits\10'
 $IncVer = (Get-ChildItem "$KitRoot\Include" -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'km\fwpsk.h') } | Sort-Object Name -Descending | Select-Object -First 1).Name
 if (-not $IncVer) { throw "WDK km\fwpsk.h not found under $KitRoot\Include" }
-$KmdfVer = (Get-ChildItem "$KitRoot\Include\wdf\kmdf" -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
+$KmdfVer = if (Test-Path "$KitRoot\Include\wdf\kmdf\1.33") { '1.33' } else {
+    (Get-ChildItem "$KitRoot\Include\wdf\kmdf" -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
+}
 if (-not $KmdfVer) { throw "WDK KMDF headers not found under $KitRoot\Include\wdf\kmdf" }
 
 Write-Host "WDK_VER=$IncVer KMDF_VER=$KmdfVer"
@@ -35,7 +37,7 @@ foreach ($s in $srcList) {
     $srcPath = Join-Path $DrvDir $s
     $objPath = Join-Path $OutDir ($s -replace '\.c$', '.obj')
     $objs += "`"$objPath`""
-    $batLines += "cl.exe /nologo /c /kernel /std:c17 /W4 /WX /O2 /GS /guard:cf /Zp8 /D_KERNEL_MODE /D_AMD64_ /DAMD64 /D_WIN64 /DNDIS680=1 /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 /I`"$Root\include`" /I`"$DrvDir`" /I`"$incKm`" /I`"$incShared`" /I`"$incKmdf`" /Fo`"$objPath`" `"$srcPath`""
+    $batLines += "cl.exe /nologo /c /kernel /std:c17 /W4 /WX /external:W0 /O2 /GS /guard:cf /Zp8 /D_AMD64_ /DAMD64 /D_WIN64 /DNDIS680=1 /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 /I`"$Root\include`" /I`"$DrvDir`" /external:I`"$incKm`" /external:I`"$incShared`" /external:I`"$incKmdf`" /Fo`"$objPath`" `"$srcPath`""
     $batLines += 'if errorlevel 1 exit /b 1'
 }
 
@@ -59,22 +61,37 @@ $sysInfo = Get-Item $sysPath
 Write-Host ("SYS_BUILD_SECONDS=" + [math]::Round($sw.Elapsed.TotalSeconds, 2))
 Write-Host ("OFG_WFP_SYS_BYTES=" + $sysInfo.Length + " (" + [math]::Round($sysInfo.Length / 1KB, 1) + " KiB)")
 
-# HVCI & NX-Pool PE Static Gate
-$headers = Get-Content (Join-Path $OutDir 'headers.txt') -Raw
-$imports = Get-Content (Join-Path $OutDir 'imports.txt') -Raw
+# Locale-independent binary PE HVCI & NX-Pool Static Gate
+$peBytes = [System.IO.File]::ReadAllBytes($sysPath)
+$peOff = [BitConverter]::ToInt32($peBytes, 0x3C)
+if ([BitConverter]::ToUInt32($peBytes, $peOff) -ne 0x00004550) { throw 'Invalid PE signature' }
+$numSections = [BitConverter]::ToUInt16($peBytes, $peOff + 6)
+$optSize = [BitConverter]::ToUInt16($peBytes, $peOff + 20)
+$optOff = $peOff + 24
+$optMagic = [BitConverter]::ToUInt16($peBytes, $optOff)
+if ($optMagic -ne 0x020B) { throw "Expected PE32+ (0x020B), got 0x$($optMagic.ToString('X'))" }
 
-if ($headers -notmatch 'Force integrity') { throw 'HVCI GATE FAIL: missing IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY (/INTEGRITYCHECK)' }
-if ($headers -notmatch 'Guard') { throw 'HVCI GATE FAIL: missing /GUARD:CF' }
+$dllChars = [BitConverter]::ToUInt16($peBytes, $optOff + 70)
+$hasForceIntegrity = (($dllChars -band 0x0080) -ne 0)
+$hasGuardCf = (($dllChars -band 0x4000) -ne 0)
+$hasNxCompat = (($dllChars -band 0x0100) -ne 0)
 
-# Check zero RWX sections
-$sections = $headers -split 'SECTION HEADER #'
-foreach ($sec in $sections | Select-Object -Skip 1) {
-    if (($sec -match 'Execute') -and ($sec -match 'Write')) {
-        throw "HVCI GATE FAIL: RWX section detected!`n$sec"
+if (-not $hasForceIntegrity) { throw "HVCI GATE FAIL: IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY (0x0080) not set (DllCharacteristics=0x$($dllChars.ToString('X4')))" }
+if (-not $hasGuardCf) { throw "HVCI GATE FAIL: IMAGE_DLLCHARACTERISTICS_GUARD_CF (0x4000) not set (DllCharacteristics=0x$($dllChars.ToString('X4')))" }
+
+$secOff = $optOff + $optSize
+for ($i = 0; $i -lt $numSections; $i++) {
+    $off = $secOff + ($i * 40)
+    $secName = [System.Text.Encoding]::ASCII.GetString($peBytes, $off, 8).Trim([char]0)
+    $secChars = [BitConverter]::ToUInt32($peBytes, $off + 36)
+    $isExec = (($secChars -band 0x20000000) -ne 0)
+    $isWrite = (($secChars -band 0x80000000) -ne 0)
+    if ($isExec -and $isWrite) {
+        throw "HVCI GATE FAIL: RWX section detected: $secName (0x$($secChars.ToString('X8')))"
     }
 }
 
-# Check zero forbidden non-NX pool APIs
+$imports = Get-Content (Join-Path $OutDir 'imports.txt') -Raw
 if ($imports -match '\bExAllocatePool\b' -or $imports -match '\bExAllocatePoolWithTag\b') {
     throw 'HVCI GATE FAIL: forbidden non-NX ExAllocatePool/ExAllocatePoolWithTag import detected!'
 }
@@ -82,4 +99,4 @@ if ($imports -notmatch '\bExAllocatePool2\b') {
     throw 'HVCI GATE FAIL: expected ExAllocatePool2 NX pool import!'
 }
 
-Write-Host 'HVCI_PE_GATE=PASS (FORCE_INTEGRITY=1, GUARD_CF=1, ZERO_RWX=1, NX_POOL_ONLY=1)'
+Write-Host ("HVCI_PE_GATE=PASS (DllCharacteristics=0x" + $dllChars.ToString('X4') + ", FORCE_INTEGRITY=1, GUARD_CF=1, NX_COMPAT=" + [int]$hasNxCompat + ", SECTIONS=" + $numSections + ", ZERO_RWX=1, NX_POOL_ONLY=1)")
