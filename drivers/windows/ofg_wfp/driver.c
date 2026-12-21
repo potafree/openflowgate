@@ -34,6 +34,24 @@ const GUID OFG_CALLOUT_CLOSURE_V4_GUID =
 const GUID OFG_CALLOUT_CLOSURE_V6_GUID =
     { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x16 } };
 
+const GUID OFG_CALLOUT_UDP_ASSIGN_V4_GUID =
+    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x21 } };
+
+const GUID OFG_CALLOUT_UDP_ASSIGN_V6_GUID =
+    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x22 } };
+
+const GUID OFG_CALLOUT_UDP_RELEASE_V4_GUID =
+    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x23 } };
+
+const GUID OFG_CALLOUT_UDP_RELEASE_V6_GUID =
+    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x24 } };
+
+const GUID OFG_CALLOUT_DGRAM_V4_GUID =
+    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x25 } };
+
+const GUID OFG_CALLOUT_DGRAM_V6_GUID =
+    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x26 } };
+
 #define OFG_ALLOC_MAGIC 0x4E584F47U /* 'GOXN' */
 
 static volatile LONG64* BucketCounter(_In_ OFG_POOL_BUCKET bucket, _Out_ LONG64* out_cap) {
@@ -102,6 +120,7 @@ static VOID OfgEvtDriverUnload(_In_ WDFDRIVER Driver) {
     }
 
     OfgWfpCleanup();
+    OfgUdpSubsystemCleanup();
     OfgProcTreeCleanup();
     OfgDrainPendingClassifiesPermit();
     OfgClearQueuedEvents();
@@ -120,8 +139,10 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     KeInitializeSpinLock(&g_Ofg.proc_lock);
     KeInitializeSpinLock(&g_Ofg.pend_lock);
     KeInitializeSpinLock(&g_Ofg.event_lock);
+    KeInitializeSpinLock(&g_Ofg.udp_lock);
     InitializeListHead(&g_Ofg.pending_list);
     InitializeListHead(&g_Ofg.event_list);
+    InitializeListHead(&g_Ofg.udp_list);
     g_Ofg.next_endpoint_id = 100;
     g_Ofg.next_classify_id = 1;
     InterlockedExchange(&g_Ofg.session_state, OFG_STATE_STANDBY);
@@ -154,6 +175,12 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     }
 
     status = OfgProcTreeInit();
+    if (!NT_SUCCESS(status)) {
+        OfgEvtDriverUnload(g_Ofg.driver);
+        return status;
+    }
+
+    status = OfgUdpSubsystemInit();
     if (!NT_SUCCESS(status)) {
         OfgEvtDriverUnload(g_Ofg.driver);
         return status;

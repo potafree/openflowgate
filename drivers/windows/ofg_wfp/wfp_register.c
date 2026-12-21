@@ -120,6 +120,36 @@ static NTSTATUS RegisterAllCallouts(_In_ PDEVICE_OBJECT wdm_device) {
         L"OFG Endpoint Closure V6", OfgClassifyEndpointClosure, FWP_ACTION_CALLOUT_INSPECTION, &g_Ofg.callout_closure_v6);
     if (!NT_SUCCESS(status)) goto fail_abort;
 
+    status = RegisterSingleLayer(
+        wdm_device, &OFG_CALLOUT_UDP_ASSIGN_V4_GUID, &FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4,
+        L"OFG UDP Assign V4", OfgClassifyUdpResourceAssign, FWP_ACTION_CALLOUT_INSPECTION, &g_Ofg.callout_udp_assign_v4);
+    if (!NT_SUCCESS(status)) goto fail_abort;
+
+    status = RegisterSingleLayer(
+        wdm_device, &OFG_CALLOUT_UDP_ASSIGN_V6_GUID, &FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6,
+        L"OFG UDP Assign V6", OfgClassifyUdpResourceAssign, FWP_ACTION_CALLOUT_INSPECTION, &g_Ofg.callout_udp_assign_v6);
+    if (!NT_SUCCESS(status)) goto fail_abort;
+
+    status = RegisterSingleLayer(
+        wdm_device, &OFG_CALLOUT_UDP_RELEASE_V4_GUID, &FWPM_LAYER_ALE_RESOURCE_RELEASE_V4,
+        L"OFG UDP Release V4", OfgClassifyUdpResourceRelease, FWP_ACTION_CALLOUT_INSPECTION, &g_Ofg.callout_udp_release_v4);
+    if (!NT_SUCCESS(status)) goto fail_abort;
+
+    status = RegisterSingleLayer(
+        wdm_device, &OFG_CALLOUT_UDP_RELEASE_V6_GUID, &FWPM_LAYER_ALE_RESOURCE_RELEASE_V6,
+        L"OFG UDP Release V6", OfgClassifyUdpResourceRelease, FWP_ACTION_CALLOUT_INSPECTION, &g_Ofg.callout_udp_release_v6);
+    if (!NT_SUCCESS(status)) goto fail_abort;
+
+    status = RegisterSingleLayer(
+        wdm_device, &OFG_CALLOUT_DGRAM_V4_GUID, &FWPM_LAYER_DATAGRAM_DATA_V4,
+        L"OFG Datagram Data V4", OfgClassifyDatagramData, FWP_ACTION_CALLOUT_TERMINATING, &g_Ofg.callout_dgram_v4);
+    if (!NT_SUCCESS(status)) goto fail_abort;
+
+    status = RegisterSingleLayer(
+        wdm_device, &OFG_CALLOUT_DGRAM_V6_GUID, &FWPM_LAYER_DATAGRAM_DATA_V6,
+        L"OFG Datagram Data V6", OfgClassifyDatagramData, FWP_ACTION_CALLOUT_TERMINATING, &g_Ofg.callout_dgram_v6);
+    if (!NT_SUCCESS(status)) goto fail_abort;
+
     status = FwpmTransactionCommit0(g_Ofg.engine_handle);
     if (!NT_SUCCESS(status)) {
         goto fail_abort;
@@ -158,9 +188,12 @@ VOID OfgWfpCleanup(VOID) {
     }
 
     UINT32* ids[] = {
-        &g_Ofg.callout_connect_v4, &g_Ofg.callout_connect_v6,
-        &g_Ofg.callout_flow_v4,    &g_Ofg.callout_flow_v6,
-        &g_Ofg.callout_closure_v4, &g_Ofg.callout_closure_v6
+        &g_Ofg.callout_connect_v4,     &g_Ofg.callout_connect_v6,
+        &g_Ofg.callout_flow_v4,        &g_Ofg.callout_flow_v6,
+        &g_Ofg.callout_closure_v4,     &g_Ofg.callout_closure_v6,
+        &g_Ofg.callout_udp_assign_v4,  &g_Ofg.callout_udp_assign_v6,
+        &g_Ofg.callout_udp_release_v4, &g_Ofg.callout_udp_release_v6,
+        &g_Ofg.callout_dgram_v4,       &g_Ofg.callout_dgram_v6
     };
     for (size_t i = 0; i < RTL_NUMBER_OF(ids); ++i) {
         if (*(ids[i]) != 0) {

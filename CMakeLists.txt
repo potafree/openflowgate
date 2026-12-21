@@ -51,6 +51,13 @@ if(WIN32)
     target_link_libraries(nfapi PRIVATE ws2_32 advapi32)
 endif()
 
+# Minimal privileged daemon skeleton (ofg_service.exe)
+add_executable(ofg_service
+    src/service/ofg_service.cpp
+)
+target_include_directories(ofg_service PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ofg_service PRIVATE ofg)
+
 # Pure C17 compile-time & runtime ABI layout verification
 add_executable(ofg_abi_c17_test
     tests/abi_contract_c17.c

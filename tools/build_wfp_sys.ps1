@@ -24,7 +24,7 @@ $incKmdf = "$KitRoot\Include\wdf\kmdf\$KmdfVer"
 $libKm = "$KitRoot\Lib\$IncVer\km\x64"
 $libKmdf = "$KitRoot\Lib\wdf\kmdf\x64\$KmdfVer"
 
-$srcList = @('driver.c', 'device.c', 'wfp_register.c', 'proc_tree.c', 'callout_tcp.c', 'watchdog.c')
+$srcList = @('driver.c', 'device.c', 'wfp_register.c', 'proc_tree.c', 'callout_tcp.c', 'callout_udp.c', 'watchdog.c')
 $objs = @()
 
 $batLines = @(
@@ -44,7 +44,7 @@ foreach ($s in $srcList) {
 $sysPath = Join-Path $OutDir 'ofg_wfp.sys'
 $pdbPath = Join-Path $OutDir 'ofg_wfp.pdb'
 $objArgs = $objs -join ' '
-$batLines += "link.exe /nologo /DRIVER /KERNEL /SUBSYSTEM:NATIVE,10.00 /MACHINE:X64 /ENTRY:FxDriverEntry /INTEGRITYCHECK /GUARD:CF /OPT:REF /OPT:ICF /MERGE:_TEXT=.text /OUT:`"$sysPath`" /PDB:`"$pdbPath`" /LIBPATH:`"$libKm`" /LIBPATH:`"$libKmdf`" $objArgs WdfDriverEntry.lib WdfLdr.lib ntoskrnl.lib hal.lib fwpkclnt.lib netio.lib wdmsec.lib BufferOverflowFastFailK.lib uuid.lib"
+$batLines += "link.exe /nologo /DRIVER /KERNEL /SUBSYSTEM:NATIVE,10.00 /MACHINE:X64 /ENTRY:FxDriverEntry /INTEGRITYCHECK /GUARD:CF /OPT:REF /OPT:ICF /MERGE:_TEXT=.text /OUT:`"$sysPath`" /PDB:`"$pdbPath`" /LIBPATH:`"$libKm`" /LIBPATH:`"$libKmdf`" $objArgs WdfDriverEntry.lib WdfLdr.lib ntoskrnl.lib hal.lib fwpkclnt.lib netio.lib ndis.lib wdmsec.lib BufferOverflowFastFailK.lib uuid.lib"
 $batLines += 'if errorlevel 1 exit /b 1'
 $batLines += "dumpbin /headers `"$sysPath`" > `"$OutDir\headers.txt`""
 $batLines += "dumpbin /imports `"$sysPath`" > `"$OutDir\imports.txt`""

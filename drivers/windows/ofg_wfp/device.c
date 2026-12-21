@@ -190,6 +190,25 @@ static VOID OfgEvtIoDeviceControl(
             break;
         }
 
+        case IOCTL_OFG_UDP_INJECT_SEND:
+        case IOCTL_OFG_UDP_INJECT_RECV: {
+            OFG_UDP_INJECT_IOCTL* in_u = NULL;
+            size_t actual_len = 0;
+            if (InputBufferLength < sizeof(OFG_UDP_INJECT_IOCTL)) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(OFG_UDP_INJECT_IOCTL), (PVOID*)&in_u, &actual_len);
+            if (!NT_SUCCESS(status)) break;
+            if (FIELD_OFFSET(OFG_UDP_INJECT_IOCTL, payload) + in_u->payload_len > actual_len) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            OfgWatchdogTouch();
+            status = OfgUdpInjectPacket(in_u, (IoControlCode == IOCTL_OFG_UDP_INJECT_RECV) ? TRUE : FALSE);
+            break;
+        }
+
         default:
             status = STATUS_INVALID_DEVICE_REQUEST;
             break;

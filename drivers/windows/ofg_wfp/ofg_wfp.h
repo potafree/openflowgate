@@ -95,6 +95,28 @@ typedef struct _OFG_QUERY_PROC_RESP {
     uint16_t nt_path[260];
 } OFG_QUERY_PROC_RESP;
 
+typedef struct _OFG_UDP_ENDPOINT {
+    LIST_ENTRY list_entry;
+    uint64_t   endpoint_id;
+    UINT64     transport_handle;
+    uint32_t   pid;
+    uint16_t   ip_family;
+    uint16_t   reserved;
+    uint8_t    local_addr[28];
+} OFG_UDP_ENDPOINT;
+
+typedef struct _OFG_UDP_INJECT_IOCTL {
+    uint64_t endpoint_id;
+    UINT64   endpoint_handle;
+    uint32_t interface_index;
+    uint32_t sub_interface_index;
+    uint16_t ip_family;
+    uint16_t reserved;
+    uint32_t payload_len;
+    uint8_t  remote_addr[28];
+    uint8_t  payload[1];
+} OFG_UDP_INJECT_IOCTL;
+
 typedef struct _OFG_GLOBALS {
     WDFDRIVER          driver;
     WDFDEVICE          control_device;
@@ -105,6 +127,8 @@ typedef struct _OFG_GLOBALS {
     HANDLE             engine_handle;
     HANDLE             bfe_sub_handle;
     HANDLE             redirect_handle;
+    HANDLE             udp_inject_handle;
+    NDIS_HANDLE        nbl_pool;
 
     UINT32             callout_connect_v4;
     UINT32             callout_connect_v6;
@@ -112,6 +136,12 @@ typedef struct _OFG_GLOBALS {
     UINT32             callout_flow_v6;
     UINT32             callout_closure_v4;
     UINT32             callout_closure_v6;
+    UINT32             callout_udp_assign_v4;
+    UINT32             callout_udp_assign_v6;
+    UINT32             callout_udp_release_v4;
+    UINT32             callout_udp_release_v6;
+    UINT32             callout_dgram_v4;
+    UINT32             callout_dgram_v6;
 
     volatile LONG      session_state; /* OFG_SESSION_STATE */
     volatile LONG64    last_heartbeat_100ns;
@@ -140,6 +170,9 @@ typedef struct _OFG_GLOBALS {
     KSPIN_LOCK         event_lock;
     LIST_ENTRY         event_list;
     ULONG              event_list_count;
+
+    KSPIN_LOCK         udp_lock;
+    LIST_ENTRY         udp_list;
 } OFG_GLOBALS;
 
 extern OFG_GLOBALS g_Ofg;
@@ -151,6 +184,12 @@ extern const GUID OFG_CALLOUT_FLOW_V4_GUID;
 extern const GUID OFG_CALLOUT_FLOW_V6_GUID;
 extern const GUID OFG_CALLOUT_CLOSURE_V4_GUID;
 extern const GUID OFG_CALLOUT_CLOSURE_V6_GUID;
+extern const GUID OFG_CALLOUT_UDP_ASSIGN_V4_GUID;
+extern const GUID OFG_CALLOUT_UDP_ASSIGN_V6_GUID;
+extern const GUID OFG_CALLOUT_UDP_RELEASE_V4_GUID;
+extern const GUID OFG_CALLOUT_UDP_RELEASE_V6_GUID;
+extern const GUID OFG_CALLOUT_DGRAM_V4_GUID;
+extern const GUID OFG_CALLOUT_DGRAM_V6_GUID;
 
 /* NX pool quota allocator (ExAllocatePool2 only) */
 PVOID OfgAllocNx(_In_ SIZE_T bytes, _In_ OFG_POOL_BUCKET bucket);
@@ -211,6 +250,38 @@ NTSTATUS OfgCompletePendingVerdict(_In_ const OFG_VERDICT_IOCTL* verdict);
 VOID     OfgEnqueueEvent(_In_ const OFG_EVENT_RECORD* rec);
 VOID     OfgPumpEventsToWaitingIrp(VOID);
 VOID     OfgClearQueuedEvents(VOID);
+
+/* UDP Datagram callouts & transport injection */
+NTSTATUS OfgUdpSubsystemInit(VOID);
+VOID     OfgUdpSubsystemCleanup(VOID);
+NTSTATUS OfgUdpInjectPacket(_In_ const OFG_UDP_INJECT_IOCTL* req, _In_ BOOLEAN is_inbound);
+
+VOID NTAPI OfgClassifyUdpResourceAssign(
+    _In_ const FWPS_INCOMING_VALUES0* inFixedValues,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
+    _Inout_opt_ void* layerData,
+    _In_opt_ const void* classifyContext,
+    _In_ const FWPS_FILTER1* filter,
+    _In_ UINT64 flowContext,
+    _Inout_ FWPS_CLASSIFY_OUT0* classifyOut);
+
+VOID NTAPI OfgClassifyUdpResourceRelease(
+    _In_ const FWPS_INCOMING_VALUES0* inFixedValues,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
+    _Inout_opt_ void* layerData,
+    _In_opt_ const void* classifyContext,
+    _In_ const FWPS_FILTER1* filter,
+    _In_ UINT64 flowContext,
+    _Inout_ FWPS_CLASSIFY_OUT0* classifyOut);
+
+VOID NTAPI OfgClassifyDatagramData(
+    _In_ const FWPS_INCOMING_VALUES0* inFixedValues,
+    _In_ const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
+    _Inout_opt_ void* layerData,
+    _In_opt_ const void* classifyContext,
+    _In_ const FWPS_FILTER1* filter,
+    _In_ UINT64 flowContext,
+    _Inout_ FWPS_CLASSIFY_OUT0* classifyOut);
 
 /* 25ms WDFTIMER Watchdog */
 NTSTATUS OfgWatchdogInit(_In_ WDFDEVICE device);
