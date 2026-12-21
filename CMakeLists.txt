@@ -15,6 +15,7 @@ add_library(ofg_core STATIC
     src/core/ofg_engine.cpp
     src/core/win32_transport.cpp
     src/core/iocp_proxy.cpp
+    src/core/proc_cache.cpp
 )
 target_include_directories(ofg_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -30,6 +31,7 @@ add_library(ofg SHARED
     src/core/ofg_engine.cpp
     src/core/win32_transport.cpp
     src/core/iocp_proxy.cpp
+    src/core/proc_cache.cpp
     src/core/ofg_dll_exports.cpp
 )
 target_include_directories(ofg PUBLIC
@@ -80,6 +82,16 @@ target_include_directories(ofg_tier_a_tests PRIVATE
 )
 target_link_libraries(ofg_tier_a_tests PRIVATE ofg_core)
 add_dependencies(ofg_tier_a_tests nfapi ofg)
+
+# Head-to-head native IOCP vs thread-per-connection & syscall cache benchmark
+add_executable(ofg_bench
+    benchmarks/ofg_bench.cpp
+)
+target_include_directories(ofg_bench PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(ofg_bench PRIVATE ofg_core ws2_32 psapi)
 
 enable_testing()
 add_test(NAME ofg_abi_c17_test COMMAND ofg_abi_c17_test)

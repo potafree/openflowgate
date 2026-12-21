@@ -1,4 +1,5 @@
 #include "core/mock_driver.h"
+#include "core/proc_cache.h"
 #include "core/win32_transport.h"
 
 #include <algorithm>
@@ -571,8 +572,15 @@ ofg_status_t OFG_CC ofg_process_query_path_w(ofg_handle_t h,
                                              uint16_t* out_utf16_buf,
                                              uint32_t buf_chars) {
     if (!h || !out_utf16_buf || buf_chars == 0) return OFG_ERR_INVALID_ARG;
-    if (!h->use_mock && h->win32_transport) {
-        return h->win32_transport->query_process_path(pid, out_utf16_buf, buf_chars);
+    if (!h->use_mock) {
+        // Fast correctness-verified (PID, CreateTime) cache before kernel IOCTL fallback
+        if (ofg::global_proc_cache().query_live_pid(pid, out_utf16_buf, buf_chars)) {
+            return OFG_OK;
+        }
+        if (h->win32_transport) {
+            return h->win32_transport->query_process_path(pid, out_utf16_buf, buf_chars);
+        }
+        return OFG_ERR_ENDPOINT_NOT_FOUND;
     }
     auto path = ofg::global_mock_driver().query_process_path(pid);
     if (!path) return OFG_ERR_ENDPOINT_NOT_FOUND;

@@ -1,5 +1,6 @@
 #include "core/iocp_proxy.h"
 #include "core/mock_driver.h"
+#include "core/proc_cache.h"
 #include "nfapi_compat/nfapi.h"
 #include "openflowgate/ofg_api.h"
 #include "windows/ofg_ioctl.h"
@@ -429,7 +430,8 @@ void test_native_iocp_tcp_udp_and_ofg_wire_header() {
     CHECK(st.active_tcp_sessions == 0);
     CHECK(st.total_tcp_bytes == static_cast<uint64_t>(kWaves * kClients) * kPayloadBytes * 2ULL);
     CHECK(st.total_udp_packets >= 32);
-    CHECK(st.pool_alloc_hits >= static_cast<uint64_t>(kClients * 2));
+    // With Zero-Byte WSARecv + TLS 64KiB scratch, fast loopback sessions need 0 slab allocs!
+    CHECK(st.pool_alloc_misses <= 64);
     engine.stop();
 
     // 6. Verify OFG Redirect Frame v1 header injection on a fresh IOCP relay
@@ -496,12 +498,49 @@ void test_native_iocp_tcp_udp_and_ofg_wire_header() {
               << ", slab_misses=" << st.pool_alloc_misses << ")\n";
 }
 
+void test_proc_path_cache_pid_reuse_safety() {
+    ofg::ProcPathCache cache;
+    const wchar_t* p1 = L"C:\\Example\\first_app.exe";
+    const wchar_t* p2 = L"C:\\Example\\reused_pid_second_app.exe";
+    uint16_t buf[260]{};
+
+    cache.insert(8888, 100001ULL, reinterpret_cast<const uint16_t*>(p1), static_cast<uint32_t>(std::wcslen(p1)));
+    CHECK(cache.lookup_exact(8888, 100001ULL, buf, 260));
+    CHECK(std::wcscmp(reinterpret_cast<const wchar_t*>(buf), p1) == 0);
+
+    // PID reuse with a different CreateTime MUST miss (zero stale aliasing!)
+    CHECK(!cache.lookup_exact(8888, 200002ULL, buf, 260));
+    CHECK(cache.stats().pid_reuse_mismatches == 1);
+
+    // Inserting new process for same PID replaces old entry cleanly
+    cache.insert(8888, 200002ULL, reinterpret_cast<const uint16_t*>(p2), static_cast<uint32_t>(std::wcslen(p2)));
+    CHECK(!cache.lookup_exact(8888, 100001ULL, buf, 260));
+    CHECK(cache.lookup_exact(8888, 200002ULL, buf, 260));
+    CHECK(std::wcscmp(reinterpret_cast<const wchar_t*>(buf), p2) == 0);
+
+    // Invalidation removes entry
+    cache.invalidate(8888, 200002ULL);
+    CHECK(!cache.lookup_exact(8888, 200002ULL, buf, 260));
+
+    // Live OS query for self PID works and warms cache
+    uint16_t self_buf[260]{};
+    DWORD self_pid = GetCurrentProcessId();
+    CHECK(cache.query_live_pid(self_pid, self_buf, 260));
+    CHECK(self_buf[0] != 0);
+    auto before_hits = cache.stats().hits;
+    CHECK(cache.query_live_pid(self_pid, self_buf, 260));
+    CHECK(cache.stats().hits == before_hits + 1);
+
+    std::cout << "[PASS] test_proc_path_cache_pid_reuse_safety (0 stale hits on PID reuse)\n";
+}
+
 } // namespace
 
 int main() {
     test_mock_driver_watchdog_and_fault_injection();
     test_nfapi_dll_exports_and_netch_dropin_flow();
     test_native_iocp_tcp_udp_and_ofg_wire_header();
+    test_proc_path_cache_pid_reuse_safety();
     if (g_failures > 0) {
         std::cerr << "FAILED: " << g_failures << " assertion(s)\n";
         return 1;
