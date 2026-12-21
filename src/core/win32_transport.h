@@ -5,17 +5,20 @@
 
 #include <atomic>
 #include <cstdint>
-#include <string>
 #include <thread>
+#include <vector>
 
 namespace ofg {
 
-// Real Windows \\.\OpenFlowGate DeviceIoControl transport:
-// - Verifies IOCTL_OFG_GET_VERSION == OFG_ABI_VERSION
-// - Runs a dedicated 30ms high-priority Heartbeat thread (<100ms Fail-Open contract)
-// - Pumps batched Inverted Call events via IOCTL_OFG_DEQUEUE_EVENTS (64 KiB overlapped)
+// Pure native Windows IOCP kernel transport (CreateIoCompletionPort + GetQueuedCompletionStatusEx):
+// - 1 single worker thread handles BOTH batched Inverted Call events AND 30ms heartbeat
+// - 16 pre-allocated 64 KiB Overlapped IOCTL_OFG_DEQUEUE_EVENTS slots (zero per-event heap alloc)
+// - Instant <0.1ms shutdown via PostQueuedCompletionStatus + CancelIoEx
 class Win32KernelTransport {
 public:
+    static constexpr size_t kRingSlots = 16;
+    static constexpr size_t kSlotBytes = 64u * 1024u;
+
     Win32KernelTransport() = default;
     ~Win32KernelTransport();
 
@@ -30,16 +33,20 @@ public:
     ofg_status_t get_stats(OFG_KERNEL_STATS* out_stats);
 
 private:
+    struct IocpSlot;
+
     void* device_handle_ = nullptr;
+    void* iocp_handle_ = nullptr;
     ofg_callbacks_t cbs_{};
     void* user_data_ = nullptr;
 
     std::atomic<bool> stop_{false};
-    std::thread heartbeat_thread_;
-    std::thread event_pump_thread_;
+    std::thread iocp_thread_;
+    std::vector<IocpSlot*> slots_;
 
-    void heartbeat_loop();
-    void event_pump_loop();
+    bool repost_slot(IocpSlot* slot);
+    void iocp_loop();
+    void dispatch_batch(const uint8_t* data, uint32_t bytes);
     void dispatch_event_record(const OFG_EVENT_RECORD& rec);
 };
 

@@ -5,16 +5,30 @@
 
 #include <algorithm>
 #include <cstring>
-#include <vector>
 
 namespace ofg {
 
+struct Win32KernelTransport::IocpSlot {
+    OVERLAPPED ov{};
+    std::vector<uint8_t> buf;
+    bool in_flight = false;
+
+    IocpSlot() : buf(Win32KernelTransport::kSlotBytes) {}
+};
+
 namespace {
 
-bool sync_ioctl(HANDLE h, DWORD code, const void* in_buf, DWORD in_len, void* out_buf, DWORD out_len, DWORD* out_returned = nullptr) {
+constexpr ULONG_PTR kCompKeyDevice   = 1;
+constexpr ULONG_PTR kCompKeyShutdown = 2;
+
+// For rare control IOCTLs (GET_VERSION / SESSION_START / SUBMIT_VERDICT) on an IOCP-bound handle:
+// Setting low bit (1) of OVERLAPPED.hEvent instructs Windows NOT to queue a spurious packet to the IOCP!
+bool sync_control_ioctl(HANDLE h, DWORD code, const void* in_buf, DWORD in_len,
+                        void* out_buf, DWORD out_len, DWORD* out_returned = nullptr) {
     OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ov.hEvent) return false;
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return false;
+    ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<ULONG_PTR>(ev) | 1ULL);
 
     DWORD returned = 0;
     BOOL ok = DeviceIoControl(
@@ -31,7 +45,7 @@ bool sync_ioctl(HANDLE h, DWORD code, const void* in_buf, DWORD in_len, void* ou
             ok = GetOverlappedResult(h, &ov, &returned, TRUE);
         }
     }
-    CloseHandle(ov.hEvent);
+    CloseHandle(ev);
     if (out_returned) *out_returned = returned;
     return ok != FALSE;
 }
@@ -59,41 +73,162 @@ ofg_status_t Win32KernelTransport::open(const OFG_SESSION_CONFIG& cfg, const ofg
         return OFG_ERR_DRIVER_UNAVAILABLE;
     }
 
+    // Bind device handle to a single native Windows I/O Completion Port (1 concurrent thread)
+    HANDLE iocp = CreateIoCompletionPort(h, nullptr, kCompKeyDevice, 1);
+    if (!iocp) {
+        CloseHandle(h);
+        return OFG_ERR_IO;
+    }
+
     uint32_t drv_ver = 0;
     DWORD got = 0;
-    if (!sync_ioctl(h, IOCTL_OFG_GET_VERSION, nullptr, 0, &drv_ver, sizeof(drv_ver), &got) ||
+    if (!sync_control_ioctl(h, IOCTL_OFG_GET_VERSION, nullptr, 0, &drv_ver, sizeof(drv_ver), &got) ||
         got < sizeof(drv_ver) || drv_ver != OFG_ABI_VERSION) {
+        CloseHandle(iocp);
         CloseHandle(h);
         return OFG_ERR_VERSION_MISMATCH;
     }
 
-    if (!sync_ioctl(h, IOCTL_OFG_SESSION_START, &cfg, sizeof(cfg), nullptr, 0)) {
+    if (!sync_control_ioctl(h, IOCTL_OFG_SESSION_START, &cfg, sizeof(cfg), nullptr, 0)) {
+        CloseHandle(iocp);
         CloseHandle(h);
         return OFG_ERR_IO;
     }
 
     device_handle_ = h;
+    iocp_handle_ = iocp;
     cbs_ = cbs;
     user_data_ = user_data;
     stop_.store(false);
 
-    heartbeat_thread_ = std::thread([this]() { heartbeat_loop(); });
-    event_pump_thread_ = std::thread([this]() { event_pump_loop(); });
+    // Pre-allocate 16 x 64 KiB zero-alloc IOCP Inverted Call buffers
+    slots_.reserve(kRingSlots);
+    for (size_t i = 0; i < kRingSlots; ++i) {
+        auto* slot = new IocpSlot();
+        slots_.push_back(slot);
+        repost_slot(slot);
+    }
+
+    // Single high-priority IOCP thread handles BOTH event batches and 30ms heartbeat
+    iocp_thread_ = std::thread([this]() { iocp_loop(); });
     return OFG_OK;
 }
 
 void Win32KernelTransport::close() {
     stop_.store(true);
     HANDLE h = static_cast<HANDLE>(device_handle_);
+    HANDLE iocp = static_cast<HANDLE>(iocp_handle_);
     if (h) {
-        sync_ioctl(h, IOCTL_OFG_SESSION_STOP, nullptr, 0, nullptr, 0);
+        sync_control_ioctl(h, IOCTL_OFG_SESSION_STOP, nullptr, 0, nullptr, 0);
         CancelIoEx(h, nullptr);
     }
-    if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
-    if (event_pump_thread_.joinable()) event_pump_thread_.join();
+    if (iocp) {
+        PostQueuedCompletionStatus(iocp, 0, kCompKeyShutdown, nullptr);
+    }
+    if (iocp_thread_.joinable()) {
+        iocp_thread_.join();
+    }
+    for (auto* s : slots_) {
+        delete s;
+    }
+    slots_.clear();
+    if (iocp) {
+        CloseHandle(iocp);
+        iocp_handle_ = nullptr;
+    }
     if (h) {
         CloseHandle(h);
         device_handle_ = nullptr;
+    }
+}
+
+bool Win32KernelTransport::repost_slot(IocpSlot* slot) {
+    HANDLE h = static_cast<HANDLE>(device_handle_);
+    if (!h || !slot || stop_.load()) return false;
+
+    std::memset(&slot->ov, 0, sizeof(slot->ov));
+    slot->in_flight = true;
+    DWORD ignored = 0;
+    BOOL ok = DeviceIoControl(
+        h,
+        IOCTL_OFG_DEQUEUE_EVENTS,
+        nullptr,
+        0,
+        slot->buf.data(),
+        static_cast<DWORD>(slot->buf.size()),
+        &ignored,
+        &slot->ov);
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) {
+            slot->in_flight = false;
+            return false;
+        }
+    }
+    // Note: even when DeviceIoControl returns TRUE synchronously, Windows queues
+    // the completion packet to the IOCP (unless FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is set).
+    return true;
+}
+
+void Win32KernelTransport::iocp_loop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    if (cbs_.on_thread_start) cbs_.on_thread_start(user_data_);
+
+    HANDLE h = static_cast<HANDLE>(device_handle_);
+    HANDLE iocp = static_cast<HANDLE>(iocp_handle_);
+    OVERLAPPED_ENTRY entries[kRingSlots]{};
+    ULONGLONG last_hb = GetTickCount64();
+
+    while (!stop_.load() && iocp) {
+        ULONG removed = 0;
+        BOOL ok = GetQueuedCompletionStatusEx(
+            iocp,
+            entries,
+            static_cast<ULONG>(kRingSlots),
+            &removed,
+            25, /* 25ms max wait -> drives 30ms heartbeat without a second thread! */
+            FALSE);
+
+        if (ok) {
+            for (ULONG i = 0; i < removed; ++i) {
+                if (entries[i].lpCompletionKey == kCompKeyShutdown) {
+                    stop_.store(true);
+                    break;
+                }
+                if (entries[i].lpOverlapped != nullptr) {
+                    auto* slot = reinterpret_cast<IocpSlot*>(entries[i].lpOverlapped);
+                    slot->in_flight = false;
+                    if (!stop_.load() && entries[i].dwNumberOfBytesTransferred >= sizeof(OFG_EVENT_BATCH_HDR)) {
+                        dispatch_batch(slot->buf.data(), entries[i].dwNumberOfBytesTransferred);
+                        last_hb = GetTickCount64();
+                    }
+                    if (!stop_.load()) {
+                        repost_slot(slot);
+                    }
+                }
+            }
+        }
+
+        if (!stop_.load() && h) {
+            ULONGLONG now = GetTickCount64();
+            if (now - last_hb >= 30) {
+                sync_control_ioctl(h, IOCTL_OFG_HEARTBEAT, nullptr, 0, nullptr, 0);
+                last_hb = now;
+            }
+        }
+    }
+
+    if (cbs_.on_thread_end) cbs_.on_thread_end(user_data_);
+}
+
+void Win32KernelTransport::dispatch_batch(const uint8_t* data, uint32_t bytes) {
+    const auto* hdr = reinterpret_cast<const OFG_EVENT_BATCH_HDR*>(data);
+    size_t off = sizeof(OFG_EVENT_BATCH_HDR);
+    for (uint32_t i = 0; i < hdr->event_count && off + sizeof(OFG_EVENT_RECORD) <= bytes; ++i) {
+        const auto* rec = reinterpret_cast<const OFG_EVENT_RECORD*>(data + off);
+        dispatch_event_record(*rec);
+        size_t step = rec->record_bytes >= sizeof(OFG_EVENT_RECORD) ? rec->record_bytes : sizeof(OFG_EVENT_RECORD);
+        off += step;
     }
 }
 
@@ -113,7 +248,7 @@ ofg_status_t Win32KernelTransport::submit_verdict(uint64_t classify_id, const of
     payload.target_proxy_pid = verdict.target_proxy_pid;
     std::memcpy(payload.redirect_addr, verdict.redirect_addr, 28);
 
-    if (!sync_ioctl(h, IOCTL_OFG_SUBMIT_VERDICT, &payload, sizeof(payload), nullptr, 0)) {
+    if (!sync_control_ioctl(h, IOCTL_OFG_SUBMIT_VERDICT, &payload, sizeof(payload), nullptr, 0)) {
         return OFG_ERR_ENDPOINT_NOT_FOUND;
     }
     return OFG_OK;
@@ -127,7 +262,7 @@ ofg_status_t Win32KernelTransport::query_process_path(uint32_t pid, uint16_t* ou
     struct { uint32_t pid; uint32_t reserved; } req{pid, 0};
     struct { uint32_t found; uint32_t path_chars; uint16_t nt_path[260]; } resp{};
     DWORD got = 0;
-    if (!sync_ioctl(h, IOCTL_OFG_QUERY_PROC_PATH, &req, sizeof(req), &resp, sizeof(resp), &got) ||
+    if (!sync_control_ioctl(h, IOCTL_OFG_QUERY_PROC_PATH, &req, sizeof(req), &resp, sizeof(resp), &got) ||
         got < sizeof(resp) || !resp.found) {
         return OFG_ERR_ENDPOINT_NOT_FOUND;
     }
@@ -142,47 +277,11 @@ ofg_status_t Win32KernelTransport::get_stats(OFG_KERNEL_STATS* out_stats) {
     if (!h) return OFG_ERR_NOT_INITIALIZED;
     if (!out_stats) return OFG_ERR_INVALID_ARG;
     DWORD got = 0;
-    if (!sync_ioctl(h, IOCTL_OFG_GET_STATS, nullptr, 0, out_stats, sizeof(*out_stats), &got) ||
+    if (!sync_control_ioctl(h, IOCTL_OFG_GET_STATS, nullptr, 0, out_stats, sizeof(*out_stats), &got) ||
         got < sizeof(*out_stats)) {
         return OFG_ERR_IO;
     }
     return OFG_OK;
-}
-
-void Win32KernelTransport::heartbeat_loop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    HANDLE h = static_cast<HANDLE>(device_handle_);
-    while (!stop_.load()) {
-        if (h) sync_ioctl(h, IOCTL_OFG_HEARTBEAT, nullptr, 0, nullptr, 0);
-        Sleep(30);
-    }
-}
-
-void Win32KernelTransport::event_pump_loop() {
-    if (cbs_.on_thread_start) cbs_.on_thread_start(user_data_);
-
-    HANDLE h = static_cast<HANDLE>(device_handle_);
-    std::vector<uint8_t> batch_buf(64u * 1024u);
-    while (!stop_.load() && h) {
-        DWORD got = 0;
-        if (!sync_ioctl(h, IOCTL_OFG_DEQUEUE_EVENTS, nullptr, 0,
-                        batch_buf.data(), static_cast<DWORD>(batch_buf.size()), &got)) {
-            if (stop_.load()) break;
-            Sleep(10);
-            continue;
-        }
-        if (got < sizeof(OFG_EVENT_BATCH_HDR)) continue;
-        const auto* hdr = reinterpret_cast<const OFG_EVENT_BATCH_HDR*>(batch_buf.data());
-        size_t off = sizeof(OFG_EVENT_BATCH_HDR);
-        for (uint32_t i = 0; i < hdr->event_count && off + sizeof(OFG_EVENT_RECORD) <= got; ++i) {
-            const auto* rec = reinterpret_cast<const OFG_EVENT_RECORD*>(batch_buf.data() + off);
-            dispatch_event_record(*rec);
-            size_t step = rec->record_bytes >= sizeof(OFG_EVENT_RECORD) ? rec->record_bytes : sizeof(OFG_EVENT_RECORD);
-            off += step;
-        }
-    }
-
-    if (cbs_.on_thread_end) cbs_.on_thread_end(user_data_);
 }
 
 void Win32KernelTransport::dispatch_event_record(const OFG_EVENT_RECORD& rec) {
