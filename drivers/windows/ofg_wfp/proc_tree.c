@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Clean-room process tree tracker (PsSetCreateProcessNotifyRoutineEx).
  * Requires /INTEGRITYCHECK linker flag. Caches NT path & basename at PASSIVE_LEVEL
@@ -96,9 +97,7 @@ static VOID OfgProcessNotifyEx(
 }
 
 NTSTATUS OfgProcTreeInit(VOID) {
-    for (ULONG i = 0; i < OFG_PROC_HASH_BUCKETS; ++i) {
-        InitializeListHead(&g_Ofg.proc_buckets[i]);
-    }
+    /* proc_buckets list heads are initialised in DriverEntry. */
     NTSTATUS status = PsSetCreateProcessNotifyRoutineEx(OfgProcessNotifyEx, FALSE);
     if (NT_SUCCESS(status)) {
         g_Ofg.proc_notify_registered = TRUE;

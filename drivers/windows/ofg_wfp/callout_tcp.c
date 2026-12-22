@@ -1,6 +1,7 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * WFP ALE_CONNECT_REDIRECT_V4/V6 callout, 4-state chain anti-loopback,
- * Inverted Call event batching & FwpsPendClassify0 async verdict completion.
+ * WFP ALE_CONNECT_REDIRECT_V4/V6 callout, redirect-state loop prevention,
+ * inverted-call event batching and FwpsPendClassify0 asynchronous verdict completion.
  */
 
 #include "ofg_wfp.h"
@@ -246,7 +247,7 @@ VOID NTAPI OfgClassifyConnectRedirect(
         return;
     }
 
-    /* 4-state chain anti-loopback check */
+    /* Skip connections this driver already redirected (prevents redirect loops). */
     if (FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_REDIRECT_RECORD_HANDLE)) {
         FWPS_CONNECTION_REDIRECT_STATE rstate = FwpsQueryConnectionRedirectState0(
             inMetaValues->redirectRecords, g_Ofg.redirect_handle, NULL);
@@ -266,7 +267,7 @@ VOID NTAPI OfgClassifyConnectRedirect(
         return;
     }
 
-    /* P0-SEC-02: Isolate by target user SID so SYSTEM/Session 0/other users are never intercepted */
+    /* Restrict interception to the configured target user SID (if any). */
     UINT32 user_field = is_v4
         ? FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_ALE_USER_ID
         : FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_ALE_USER_ID;
@@ -303,7 +304,7 @@ VOID NTAPI OfgClassifyConnectRedirect(
         }
     }
 
-    /* Kernel fast-path ruleset evaluation (zero FwpsPendClassify0 / zero userland RTT!) */
+    /* Kernel fast-path ruleset evaluation (no pend, no userland round trip). */
     uint32_t kact = OfgEvaluateKernelRules(pid, IPPROTO_TCP);
     if (kact == OFG_KRULE_PERMIT) {
         classifyOut->actionType = FWP_ACTION_PERMIT;
@@ -464,6 +465,8 @@ VOID NTAPI OfgClassifyConnectRedirect(
         return;
     }
 
+    /* Pended classify: the only legal output is BLOCK with the write right
+     * cleared; the real decision is delivered later via FwpsCompleteClassify0. */
     classifyOut->actionType = FWP_ACTION_BLOCK;
     classifyOut->rights &= ~FWPS_RIGHT_ACTION_WRITE;
 
@@ -480,54 +483,21 @@ VOID NTAPI OfgClassifyConnectRedirect(
     RtlCopyMemory(ev.local_addr, entry->local_addr, 28);
     RtlCopyMemory(ev.remote_addr, entry->remote_addr, 28);
 
+    /* Never complete the classify from inside this classifyFn. The entry is
+     * always queued; if the session left ACTIVE concurrently, the 25 ms
+     * watchdog sweep force-drains it with PERMIT (it drains whenever the
+     * state is not ACTIVE). 'entry' must not be touched after the unlock. */
+    BOOLEAN still_active;
     KLOCK_QUEUE_HANDLE lqh;
     KeAcquireInStackQueuedSpinLock(&g_Ofg.pend_lock, &lqh);
-    /* P0-WFP-01: re-verify ACTIVE under pend_lock so a concurrent Fail-Open/Stop
-     * can NEVER leave a freshly pended entry orphaned in pending_list! */
-    if (InterlockedCompareExchange(&g_Ofg.session_state, 0, 0) != OFG_STATE_ACTIVE) {
-        KeReleaseInStackQueuedSpinLock(&lqh);
-        CompleteSinglePending(entry, 0U, 0, NULL);
-        return;
-    }
     InsertTailList(&g_Ofg.pending_list, &entry->list_entry);
     InterlockedIncrement(&g_Ofg.pending_count);
+    still_active = (InterlockedCompareExchange(&g_Ofg.session_state, 0, 0) == OFG_STATE_ACTIVE);
     KeReleaseInStackQueuedSpinLock(&lqh);
 
-    OfgEnqueueEvent(&ev);
-}
-
-VOID NTAPI OfgClassifyFlowEstablished(
-    _In_ const FWPS_INCOMING_VALUES0* inFixedValues,
-    _In_ const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
-    _Inout_opt_ void* layerData,
-    _In_opt_ const void* classifyContext,
-    _In_ const FWPS_FILTER1* filter,
-    _In_ UINT64 flowContext,
-    _Inout_ FWPS_CLASSIFY_OUT0* classifyOut) {
-    UNREFERENCED_PARAMETER(inFixedValues);
-    UNREFERENCED_PARAMETER(inMetaValues);
-    UNREFERENCED_PARAMETER(layerData);
-    UNREFERENCED_PARAMETER(classifyContext);
-    UNREFERENCED_PARAMETER(filter);
-    UNREFERENCED_PARAMETER(flowContext);
-    classifyOut->actionType = FWP_ACTION_PERMIT;
-}
-
-VOID NTAPI OfgClassifyEndpointClosure(
-    _In_ const FWPS_INCOMING_VALUES0* inFixedValues,
-    _In_ const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
-    _Inout_opt_ void* layerData,
-    _In_opt_ const void* classifyContext,
-    _In_ const FWPS_FILTER1* filter,
-    _In_ UINT64 flowContext,
-    _Inout_ FWPS_CLASSIFY_OUT0* classifyOut) {
-    UNREFERENCED_PARAMETER(inFixedValues);
-    UNREFERENCED_PARAMETER(inMetaValues);
-    UNREFERENCED_PARAMETER(layerData);
-    UNREFERENCED_PARAMETER(classifyContext);
-    UNREFERENCED_PARAMETER(filter);
-    UNREFERENCED_PARAMETER(flowContext);
-    classifyOut->actionType = FWP_ACTION_PERMIT;
+    if (still_active) {
+        OfgEnqueueEvent(&ev);
+    }
 }
 
 NTSTATUS NTAPI OfgCalloutNotify(

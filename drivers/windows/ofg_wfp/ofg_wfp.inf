@@ -1,11 +1,13 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ;
-; OpenFlowGate WFP Callout Driver (ofg_wfp.sys)
-; Non-PnP KMDF 1.31 (min 1.25) INF for Microsoft Partner Center Attestation / WHCP Submission
-; Copyright (c) potafree LLC. Licensed under GPL-3.0-or-later.
+; OpenFlowGate WFP callout driver (ofg_wfp.sys)
+; Non-PnP (primitive) KMDF 1.31 driver INF, x64. Minimum OS: Windows 10 2004 (build 19041).
+; DriverVer is rewritten from -Version by tools\pack_partner_center_cab.ps1.
+; Copyright (c) potafree LLC.
 ;
 
 [Version]
-Signature   = "$Windows NT$"
+Signature   = "$WINDOWS NT$"
 Class       = WFPCALLOUTS
 ClassGuid   = {57465043-616C-6C6F-7574-5F636C617373}
 Provider    = %ProviderName%
@@ -20,7 +22,7 @@ DefaultDestDir = 13
 1 = %DiskName%,,,""
 
 [SourceDisksFiles]
-ofg_wfp.sys = 1,,
+ofg_wfp.sys = 1
 
 [DefaultInstall.NTamd64]
 CopyFiles = OfgDriver.CopyFiles
@@ -30,13 +32,12 @@ AddService = ofg_wfp,,OfgDriver.Service
 
 [DefaultUninstall.NTamd64]
 LegacyUninstall = 1
-DelFiles = OfgDriver.CopyFiles
 
 [DefaultUninstall.NTamd64.Services]
 DelService = ofg_wfp,0x200
 
 [OfgDriver.CopyFiles]
-ofg_wfp.sys,,,0x00000040
+ofg_wfp.sys
 
 [OfgDriver.Service]
 DisplayName   = %ServiceDisplayName%

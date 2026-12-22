@@ -1,6 +1,8 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * 25ms WDFTIMER watchdog enforcing <100ms Fail-Open on daemon deadlock/stall
- * and 50ms per-connection pending classify auto-PERMIT timeout.
+ * 25 ms WDFTIMER watchdog: Fail-Open when the daemon heartbeat is older than
+ * heartbeat_timeout_ms (50..5000 ms, default 1000 ms), and PERMIT any pended
+ * classify whose verdict deadline (default 50 ms) has passed.
  */
 
 #include "ofg_wfp.h"
@@ -18,7 +20,11 @@ static VOID OfgEvtWatchdogTimer(_In_ WDFTIMER Timer) {
     LONG state = InterlockedCompareExchange(&g_Ofg.session_state, 0, 0);
     if (state == OFG_STATE_ACTIVE) {
         uint64_t last = (uint64_t)InterlockedCompareExchange64(&g_Ofg.last_heartbeat_100ns, 0, 0);
-        uint32_t hb_ms = g_Ofg.session_cfg.heartbeat_timeout_ms;
+        uint32_t hb_ms;
+        KLOCK_QUEUE_HANDLE clqh;
+        KeAcquireInStackQueuedSpinLock(&g_Ofg.config_lock, &clqh);
+        hb_ms = g_Ofg.session_cfg.heartbeat_timeout_ms;
+        KeReleaseInStackQueuedSpinLock(&clqh);
         if (hb_ms < OFG_HEARTBEAT_MIN_MS) hb_ms = OFG_HEARTBEAT_DEFAULT_MS;
         if (hb_ms > OFG_HEARTBEAT_MAX_MS) hb_ms = OFG_HEARTBEAT_MAX_MS;
 
@@ -28,8 +34,9 @@ static VOID OfgEvtWatchdogTimer(_In_ WDFTIMER Timer) {
         }
     }
 
-    /* P0-WFP-01: ALWAYS sweep pending_list whenever pending_count > 0, even in
-     * FAIL_OPEN/STANDBY state, so a race-window entry can NEVER hang in kernel! */
+    /* Sweep pending_list whenever pending_count > 0, in every state. This is
+     * also the only completion path for classifies that were queued while the
+     * session was leaving ACTIVE (classifyFn never completes them inline). */
     if (InterlockedCompareExchange(&g_Ofg.pending_count, 0, 0) == 0) {
         return;
     }

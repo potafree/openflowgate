@@ -1,5 +1,12 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * OpenFlowGate user/kernel IOCTL ABI shared by ofg_wfp.sys and userland.
+ * Every struct in this file is part of the wire ABI; sizes are pinned by
+ * static assertions at the end of the file.
+ */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -14,8 +21,8 @@ extern "C" {
 #define OFG_SUBLAYER_WEIGHT          0x7800U
 
 #define OFG_HEARTBEAT_MIN_MS         50U
-#define OFG_HEARTBEAT_DEFAULT_MS     90U
-#define OFG_HEARTBEAT_MAX_MS         95U
+#define OFG_HEARTBEAT_DEFAULT_MS     1000U
+#define OFG_HEARTBEAT_MAX_MS         5000U
 #define OFG_VERDICT_TIMEOUT_DEFAULT_MS 50U
 #define OFG_POOL_CAP_PROC_BYTES      (2U * 1024U * 1024U)
 #define OFG_POOL_CAP_FLOW_BYTES      (6U * 1024U * 1024U)
@@ -48,8 +55,15 @@ extern "C" {
 #define IOCTL_OFG_GET_STATS          OFG_CTL_CODE(OFG_DEV_NETWORK, 0x808U, OFG_METHOD_BUFFERED,   OFG_FILE_ANY_ACCESS)
 #define IOCTL_OFG_DEQUEUE_EVENTS     OFG_CTL_CODE(OFG_DEV_NETWORK, 0x810U, OFG_METHOD_OUT_DIRECT, OFG_FILE_ANY_ACCESS)
 #define IOCTL_OFG_SUBMIT_VERDICT     OFG_CTL_CODE(OFG_DEV_NETWORK, 0x811U, OFG_METHOD_BUFFERED,   OFG_FILE_ANY_ACCESS)
-#define IOCTL_OFG_UDP_INJECT_SEND    OFG_CTL_CODE(OFG_DEV_NETWORK, 0x812U, OFG_METHOD_IN_DIRECT,  OFG_FILE_ANY_ACCESS)
-#define IOCTL_OFG_UDP_INJECT_RECV    OFG_CTL_CODE(OFG_DEV_NETWORK, 0x813U, OFG_METHOD_IN_DIRECT,  OFG_FILE_ANY_ACCESS)
+/* Function codes 0x812 and 0x813 (former UDP injection IOCTLs) are retired and must not be reused. */
+
+/* OFG_SESSION_CONFIG.mode_flags */
+#define OFG_MODE_FLAG_FAST_REDIRECT    (1U << 0)
+#define OFG_MODE_FLAG_SYNC_VERDICT     (1U << 1)
+#define OFG_MODE_FLAG_UDP_DATAGRAM     (1U << 2)
+/* Required to start a session with target_user_sid_len == 0 (intercept every user).
+ * Without it the driver fails closed with STATUS_ACCESS_DENIED. */
+#define OFG_MODE_FLAG_ALLOW_ALL_USERS  (1U << 3)
 
 typedef enum _OFG_SESSION_STATE {
     OFG_STATE_STANDBY   = 0,
@@ -99,7 +113,7 @@ typedef struct _OFG_SESSION_CONFIG {
     uint16_t       local_tcp_v4_port;
     uint16_t       local_tcp_v6_port;
     uint32_t       exempt_pid_count;
-    uint32_t       target_user_sid_len; /* 0 = all users; >0 = restrict to this binary SID (P0-SEC-02) */
+    uint32_t       target_user_sid_len; /* >0: restrict to this binary SID; 0: all users, only with OFG_MODE_FLAG_ALLOW_ALL_USERS */
     OFG_EXEMPT_PID exempt_pids[16];
     uint8_t        target_user_sid[OFG_MAX_USER_SID_BYTES];
     uint32_t       reserved_tail;
@@ -171,6 +185,30 @@ typedef struct _OFG_EVENT_RECORD {
     uint32_t reserved;
 } OFG_EVENT_RECORD;
 
+/* IOCTL_OFG_SUBMIT_VERDICT input */
+typedef struct _OFG_VERDICT_IOCTL {
+    uint64_t classify_id;
+    uint32_t action; /* 0=PERMIT, 1=BLOCK, 2=REDIRECT */
+    uint32_t target_proxy_pid;
+    uint8_t  redirect_addr[28];
+    uint32_t reserved;
+} OFG_VERDICT_IOCTL;
+
+/* IOCTL_OFG_QUERY_PROC_PATH input / output */
+typedef struct _OFG_QUERY_PROC_REQ {
+    uint32_t pid;
+    uint32_t reserved;
+} OFG_QUERY_PROC_REQ;
+
+typedef struct _OFG_QUERY_PROC_RESP {
+    uint32_t found;
+    uint32_t path_chars;
+    uint16_t nt_path[260];
+} OFG_QUERY_PROC_RESP;
+
+/* IOCTL_OFG_GET_STATS output. New fields are only ever appended; the driver
+ * accepts any output buffer of at least OFG_KERNEL_STATS_V1_SIZE bytes and
+ * fills the tail fields only when the caller's buffer is large enough. */
 typedef struct _OFG_KERNEL_STATS {
     uint32_t session_state;
     uint32_t active_flows;
@@ -180,9 +218,28 @@ typedef struct _OFG_KERNEL_STATS {
     uint64_t pool_flow_bytes;
     uint64_t pool_pend_bytes;
     uint64_t total_pool_bytes;
+    /* ---- end of V1 (48 bytes) ---- */
+    uint32_t wfp_registered;              /* 1 = callouts + filters committed to BFE */
+    uint32_t callout_unregister_failures; /* FwpsCalloutUnregisterById0 gave up after retries */
 } OFG_KERNEL_STATS;
 
+#define OFG_KERNEL_STATS_V1_SIZE 48U
+
 #pragma pack(pop)
+
+#if defined(__cplusplus)
+#  define OFG_ABI_STATIC_ASSERT(expr, msg) static_assert((expr), msg)
+#else
+#  define OFG_ABI_STATIC_ASSERT(expr, msg) _Static_assert((expr), msg)
+#endif
+
+OFG_ABI_STATIC_ASSERT(sizeof(OFG_REDIRECT_CONTEXT) == 200, "OFG_REDIRECT_CONTEXT ABI size");
+OFG_ABI_STATIC_ASSERT(sizeof(OFG_VERDICT_IOCTL) == 48, "OFG_VERDICT_IOCTL ABI size");
+OFG_ABI_STATIC_ASSERT(sizeof(OFG_QUERY_PROC_REQ) == 8, "OFG_QUERY_PROC_REQ ABI size");
+OFG_ABI_STATIC_ASSERT(sizeof(OFG_QUERY_PROC_RESP) == 528, "OFG_QUERY_PROC_RESP ABI size");
+OFG_ABI_STATIC_ASSERT(sizeof(OFG_KERNEL_STATS) == 56, "OFG_KERNEL_STATS ABI size");
+OFG_ABI_STATIC_ASSERT(offsetof(OFG_KERNEL_STATS, wfp_registered) == OFG_KERNEL_STATS_V1_SIZE, "OFG_KERNEL_STATS V1 prefix must not move");
+OFG_ABI_STATIC_ASSERT(sizeof(OFG_SESSION_CONFIG) % 8 == 0, "OFG_SESSION_CONFIG must stay 8-byte aligned");
 
 #ifdef __cplusplus
 }
