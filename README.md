@@ -103,6 +103,12 @@ ctest --test-dir build-msvc -C Release --output-on-failure   # C17 ABI test + Ti
 - [CLEANROOM_POLICY.md](CLEANROOM_POLICY.md) - clean-room development rules
 - [TRADEMARK.md](TRADEMARK.md) - trademark and interoperability guidance
 
+## Code Signing Policy
+
+Free code signing for official release binaries is requested from [SignPath.io](https://signpath.io/), using a certificate provided by the [SignPath Foundation](https://signpath.org/). All release binaries are built directly from this public repository via GitHub Actions (`.github/workflows/release.yml`).
+
+OpenFlowGate collects no telemetry, analytics, or user data.
+
 ## License
 
 OpenFlowGate is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`); see [LICENSE](LICENSE). Contributions are accepted under the same license (see [CONTRIBUTING.md](CONTRIBUTING.md)) and must follow the [clean-room policy](CLEANROOM_POLICY.md).
