@@ -13,7 +13,7 @@
 
 #ifdef _KERNEL_MODE
 #define POOL_NX_OPTIN 0
-#include <ntddk.h>
+#include <ntifs.h>
 #include <wdf.h>
 #include <ntstrsafe.h>
 #include <fwpsk.h>
@@ -160,6 +160,13 @@ typedef struct _OFG_GLOBALS {
     KSPIN_LOCK         config_lock;
     OFG_SESSION_CONFIG session_cfg;
 
+    KSPIN_LOCK         rule_lock;
+    uint32_t           ruleset_active; /* 0 = legacy SYNC_VERDICT all; 1 = use kernel fast-path rules */
+    uint32_t           ruleset_default_action;
+    uint32_t           ruleset_flags;
+    uint32_t           ruleset_count;
+    OFG_KERNEL_RULE    ruleset[OFG_MAX_RULES];
+
     KSPIN_LOCK         proc_lock;
     LIST_ENTRY         proc_buckets[OFG_PROC_HASH_BUCKETS];
     BOOLEAN            proc_notify_registered;
@@ -207,8 +214,12 @@ VOID     OfgWfpCleanup(VOID);
 NTSTATUS OfgProcTreeInit(VOID);
 VOID     OfgProcTreeCleanup(VOID);
 BOOLEAN  OfgProcLookupBasename(_In_ uint32_t pid, _Out_writes_(64) uint16_t out_name[64], _Out_ uint64_t* out_create_time);
+BOOLEAN  OfgProcLookupRuleInfo(_In_ uint32_t pid, _Out_writes_(64) uint16_t out_name[64], _Out_ uint64_t* out_create_time, _Out_ uint32_t* out_parent_pid);
+VOID     OfgProcSeedProcess(_In_ const OFG_SEED_PROC_ITEM* item);
 BOOLEAN  OfgProcQueryPath(_In_ uint32_t pid, _Out_ OFG_QUERY_PROC_RESP* out_resp);
 BOOLEAN  OfgIsExemptPid(_In_ uint32_t pid);
+uint32_t OfgEvaluateKernelRules(_In_ uint32_t pid, _In_ uint8_t protocol);
+BOOLEAN  OfgMatchesTargetUserSid(_In_ const FWPS_INCOMING_VALUES0* inFixedValues, _In_ UINT32 userIdFieldIndex);
 
 /* Callouts & Inverted Call event pump */
 VOID NTAPI OfgClassifyConnectRedirect(
@@ -252,6 +263,7 @@ VOID     OfgPumpEventsToWaitingIrp(VOID);
 VOID     OfgClearQueuedEvents(VOID);
 
 /* UDP Datagram callouts & transport injection */
+VOID     OfgUdpClearEndpoints(VOID);
 NTSTATUS OfgUdpSubsystemInit(VOID);
 VOID     OfgUdpSubsystemCleanup(VOID);
 NTSTATUS OfgUdpInjectPacket(_In_ const OFG_UDP_INJECT_IOCTL* req, _In_ BOOLEAN is_inbound);

@@ -266,14 +266,26 @@ VOID NTAPI OfgClassifyConnectRedirect(
         return;
     }
 
+    /* P0-SEC-02: Isolate by target user SID so SYSTEM/Session 0/other users are never intercepted */
+    UINT32 user_field = is_v4
+        ? FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_ALE_USER_ID
+        : FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_ALE_USER_ID;
+    if (!OfgMatchesTargetUserSid(inFixedValues, user_field)) {
+        classifyOut->actionType = FWP_ACTION_PERMIT;
+        return;
+    }
+
     /* Fast-PERMIT traffic already targeting our own local proxy port on loopback (IPv4 & IPv6) */
+    BOOLEAN is_loopback_dst = FALSE;
     if (is_v4) {
         UINT32 dst_ip = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_REMOTE_ADDRESS].value.uint32;
         UINT16 dst_port = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_REMOTE_PORT].value.uint16;
-        if ((dst_ip >> 24) == 127U && g_Ofg.session_cfg.local_tcp_v4_port != 0 &&
-            dst_port == g_Ofg.session_cfg.local_tcp_v4_port) {
-            classifyOut->actionType = FWP_ACTION_PERMIT;
-            return;
+        if ((dst_ip >> 24) == 127U) {
+            is_loopback_dst = TRUE;
+            if (g_Ofg.session_cfg.local_tcp_v4_port != 0 && dst_port == g_Ofg.session_cfg.local_tcp_v4_port) {
+                classifyOut->actionType = FWP_ACTION_PERMIT;
+                return;
+            }
         }
     } else {
         const UINT8* dst_ip6 = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16;
@@ -282,11 +294,113 @@ VOID NTAPI OfgClassifyConnectRedirect(
         for (int b = 0; b < 15; ++b) {
             if (dst_ip6[b] != 0) { is_v6_loopback = FALSE; break; }
         }
-        if (is_v6_loopback && dst_ip6[15] == 1 && g_Ofg.session_cfg.local_tcp_v6_port != 0 &&
-            dst_port6 == g_Ofg.session_cfg.local_tcp_v6_port) {
+        if (is_v6_loopback && dst_ip6[15] == 1) {
+            is_loopback_dst = TRUE;
+            if (g_Ofg.session_cfg.local_tcp_v6_port != 0 && dst_port6 == g_Ofg.session_cfg.local_tcp_v6_port) {
+                classifyOut->actionType = FWP_ACTION_PERMIT;
+                return;
+            }
+        }
+    }
+
+    /* Kernel fast-path ruleset evaluation (zero FwpsPendClassify0 / zero userland RTT!) */
+    uint32_t kact = OfgEvaluateKernelRules(pid, IPPROTO_TCP);
+    if (kact == OFG_KRULE_PERMIT) {
+        classifyOut->actionType = FWP_ACTION_PERMIT;
+        return;
+    }
+    if (kact == OFG_KRULE_BLOCK) {
+        classifyOut->actionType = FWP_ACTION_BLOCK;
+        return;
+    }
+    if (kact == OFG_KRULE_REDIRECT_FAST) {
+        if (is_loopback_dst) {
             classifyOut->actionType = FWP_ACTION_PERMIT;
             return;
         }
+        uint16_t redir_port = 0;
+        uint32_t proxy_pid = 0;
+        KLOCK_QUEUE_HANDLE clqh;
+        KeAcquireInStackQueuedSpinLock(&g_Ofg.config_lock, &clqh);
+        redir_port = is_v4 ? g_Ofg.session_cfg.local_tcp_v4_port : g_Ofg.session_cfg.local_tcp_v6_port;
+        proxy_pid = g_Ofg.session_cfg.target_proxy_pid;
+        KeReleaseInStackQueuedSpinLock(&clqh);
+
+        if (redir_port == 0 || proxy_pid == 0) {
+            classifyOut->actionType = FWP_ACTION_PERMIT;
+            return;
+        }
+
+        OFG_REDIRECT_CONTEXT* rctx = (OFG_REDIRECT_CONTEXT*)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(OFG_REDIRECT_CONTEXT), OFG_POOL_TAG);
+        if (rctx == NULL) {
+            InterlockedIncrement(&g_Ofg.pool_failopen_count);
+            classifyOut->actionType = FWP_ACTION_PERMIT;
+            return;
+        }
+        RtlZeroMemory(rctx, sizeof(OFG_REDIRECT_CONTEXT));
+        rctx->magic = OFG_REDIRECT_CTX_MAGIC;
+        rctx->version = 1;
+        rctx->endpoint_id = (uint64_t)InterlockedIncrement64(&g_Ofg.next_endpoint_id);
+        rctx->pid = pid;
+        rctx->ip_family = is_v4 ? AF_INET : AF_INET6;
+        if (is_v4) {
+            UINT32 rip = RtlUlongByteSwap(inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_REMOTE_ADDRESS].value.uint32);
+            UINT32 lip = RtlUlongByteSwap(inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_LOCAL_ADDRESS].value.uint32);
+            RtlCopyMemory(rctx->orig_dst_ip, &rip, 4);
+            rctx->orig_dst_port = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_REMOTE_PORT].value.uint16;
+            RtlCopyMemory(rctx->orig_local_ip, &lip, 4);
+            rctx->orig_local_port = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V4_IP_LOCAL_PORT].value.uint16;
+        } else {
+            RtlCopyMemory(rctx->orig_dst_ip,
+                inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16, 16);
+            rctx->orig_dst_port = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_REMOTE_PORT].value.uint16;
+            RtlCopyMemory(rctx->orig_local_ip,
+                inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_LOCAL_ADDRESS].value.byteArray16->byteArray16, 16);
+            rctx->orig_local_port = inFixedValues->incomingValue[FWPS_FIELD_ALE_CONNECT_REDIRECT_V6_IP_LOCAL_PORT].value.uint16;
+        }
+        OfgProcLookupBasename(pid, rctx->proc_basename, &rctx->proc_create_time);
+
+        UINT64 ch = 0;
+        NTSTATUS st = FwpsAcquireClassifyHandle0((void*)classifyContext, 0, &ch);
+        if (!NT_SUCCESS(st)) {
+            ExFreePoolWithTag(rctx, OFG_POOL_TAG);
+            classifyOut->actionType = FWP_ACTION_PERMIT;
+            return;
+        }
+
+        FWPS_CONNECT_REQUEST0* conn_req = NULL;
+        st = FwpsAcquireWritableLayerDataPointer0(ch, filter->filterId, 0, (PVOID*)&conn_req, classifyOut);
+        if (!NT_SUCCESS(st) || conn_req == NULL) {
+            FwpsReleaseClassifyHandle0(ch);
+            ExFreePoolWithTag(rctx, OFG_POOL_TAG);
+            classifyOut->actionType = FWP_ACTION_PERMIT;
+            return;
+        }
+
+        conn_req->localRedirectHandle = g_Ofg.redirect_handle;
+        conn_req->localRedirectTargetPID = proxy_pid;
+        conn_req->localRedirectContext = rctx;
+        conn_req->localRedirectContextSize = sizeof(OFG_REDIRECT_CONTEXT);
+
+        if (is_v4) {
+            SOCKADDR_IN* sin = (SOCKADDR_IN*)&conn_req->remoteAddressAndPort;
+            RtlZeroMemory(sin, sizeof(*sin));
+            sin->sin_family = AF_INET;
+            sin->sin_addr.S_un.S_addr = RtlUlongByteSwap(0x7F000001U); /* 127.0.0.1 */
+            sin->sin_port = RtlUshortByteSwap(redir_port);
+        } else {
+            SOCKADDR_IN6* sin6 = (SOCKADDR_IN6*)&conn_req->remoteAddressAndPort;
+            RtlZeroMemory(sin6, sizeof(*sin6));
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_addr.u.Byte[15] = 1; /* ::1 */
+            sin6->sin6_port = RtlUshortByteSwap(redir_port);
+        }
+
+        FwpsApplyModifiedLayerData0(ch, conn_req, 0);
+        FwpsReleaseClassifyHandle0(ch);
+        classifyOut->actionType = FWP_ACTION_PERMIT;
+        return;
     }
 
     if (InterlockedCompareExchange(&g_Ofg.pending_count, 0, 0) >= OFG_MAX_PENDING) {

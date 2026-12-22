@@ -56,18 +56,23 @@ NTSTATUS OfgUdpSubsystemInit(VOID) {
     return STATUS_SUCCESS;
 }
 
-VOID OfgUdpSubsystemCleanup(VOID) {
+VOID OfgUdpClearEndpoints(VOID) {
     LIST_ENTRY to_free;
     InitializeListHead(&to_free);
     KLOCK_QUEUE_HANDLE lqh;
     KeAcquireInStackQueuedSpinLock(&g_Ofg.udp_lock, &lqh);
     while (!IsListEmpty(&g_Ofg.udp_list)) {
         InsertTailList(&to_free, RemoveHeadList(&g_Ofg.udp_list));
+        InterlockedDecrement(&g_Ofg.active_flows);
     }
     KeReleaseInStackQueuedSpinLock(&lqh);
     while (!IsListEmpty(&to_free)) {
         OfgFreeNx(CONTAINING_RECORD(RemoveHeadList(&to_free), OFG_UDP_ENDPOINT, list_entry));
     }
+}
+
+VOID OfgUdpSubsystemCleanup(VOID) {
+    OfgUdpClearEndpoints();
 
     if (g_Ofg.nbl_pool != NULL) {
         NdisFreeNetBufferListPool(g_Ofg.nbl_pool);
@@ -101,11 +106,17 @@ VOID NTAPI OfgClassifyUdpResourceAssign(
         : inFixedValues->incomingValue[FWPS_FIELD_ALE_RESOURCE_ASSIGNMENT_V6_IP_PROTOCOL].value.uint8;
     if (proto != IPPROTO_UDP) return;
 
+    UINT32 user_field = is_v4
+        ? FWPS_FIELD_ALE_RESOURCE_ASSIGNMENT_V4_ALE_USER_ID
+        : FWPS_FIELD_ALE_RESOURCE_ASSIGNMENT_V6_ALE_USER_ID;
+    if (!OfgMatchesTargetUserSid(inFixedValues, user_field)) return;
+
     uint32_t pid = 0;
     if (FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID)) {
         pid = (uint32_t)inMetaValues->processId;
     }
     if (OfgIsExemptPid(pid)) return;
+    if (OfgEvaluateKernelRules(pid, IPPROTO_UDP) == OFG_KRULE_PERMIT) return;
     if (!FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_TRANSPORT_ENDPOINT_HANDLE)) return;
 
     OFG_UDP_ENDPOINT* ep = (OFG_UDP_ENDPOINT*)OfgAllocNx(sizeof(OFG_UDP_ENDPOINT), OFG_BUCKET_FLOW);
@@ -228,12 +239,63 @@ VOID NTAPI OfgClassifyDatagramData(
     }
     if (OfgIsExemptPid(pid)) return;
 
-    /* Emit metadata notification; full payload absorb activates when endpoint rule matches */
+    /* Emit outbound datagram metadata when kernel rule matches a tracked UDP endpoint */
     BOOLEAN is_v4 = (inFixedValues->layerId == FWPS_LAYER_DATAGRAM_DATA_V4);
     FWP_DIRECTION dir = (FWP_DIRECTION)(is_v4
         ? inFixedValues->incomingValue[FWPS_FIELD_DATAGRAM_DATA_V4_DIRECTION].value.uint32
         : inFixedValues->incomingValue[FWPS_FIELD_DATAGRAM_DATA_V6_DIRECTION].value.uint32);
     if (dir != FWP_DIRECTION_OUTBOUND) return;
+
+    uint32_t kact = OfgEvaluateKernelRules(pid, IPPROTO_UDP);
+    if (kact == OFG_KRULE_PERMIT) return;
+    if (kact == OFG_KRULE_BLOCK) {
+        classifyOut->actionType = FWP_ACTION_BLOCK;
+        return;
+    }
+
+    if (!FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_TRANSPORT_ENDPOINT_HANDLE)) return;
+    UINT64 th = inMetaValues->transportEndpointHandle;
+    uint64_t ep_id = 0;
+    KLOCK_QUEUE_HANDLE lqh;
+    KeAcquireInStackQueuedSpinLock(&g_Ofg.udp_lock, &lqh);
+    for (PLIST_ENTRY cur = g_Ofg.udp_list.Flink; cur != &g_Ofg.udp_list; cur = cur->Flink) {
+        OFG_UDP_ENDPOINT* ep = CONTAINING_RECORD(cur, OFG_UDP_ENDPOINT, list_entry);
+        if (ep->transport_handle == th) {
+            ep_id = ep->endpoint_id;
+            break;
+        }
+    }
+    KeReleaseInStackQueuedSpinLock(&lqh);
+    if (ep_id == 0) return; /* Not a SID-matched tracked endpoint */
+
+    NET_BUFFER* nb = NET_BUFFER_LIST_FIRST_NB(nbl);
+    uint32_t dlen = (nb != NULL) ? (uint32_t)NET_BUFFER_DATA_LENGTH(nb) : 0;
+
+    OFG_EVENT_RECORD ev = { 0 };
+    ev.event_type = OFG_EV_UDP_DATAGRAM_SEND;
+    ev.record_bytes = sizeof(OFG_EVENT_RECORD);
+    ev.endpoint_id = ep_id;
+    ev.pid = pid;
+    ev.ip_family = is_v4 ? AF_INET : AF_INET6;
+    ev.protocol = IPPROTO_UDP;
+    ev.direction = 1;
+    ev.payload_len = dlen;
+    if (is_v4) {
+        SOCKADDR_IN* rsin = (SOCKADDR_IN*)ev.remote_addr;
+        rsin->sin_family = AF_INET;
+        rsin->sin_port = RtlUshortByteSwap(
+            inFixedValues->incomingValue[FWPS_FIELD_DATAGRAM_DATA_V4_IP_REMOTE_PORT].value.uint16);
+        rsin->sin_addr.S_un.S_addr = RtlUlongByteSwap(
+            inFixedValues->incomingValue[FWPS_FIELD_DATAGRAM_DATA_V4_IP_REMOTE_ADDRESS].value.uint32);
+    } else {
+        SOCKADDR_IN6* rsin6 = (SOCKADDR_IN6*)ev.remote_addr;
+        rsin6->sin6_family = AF_INET6;
+        rsin6->sin6_port = RtlUshortByteSwap(
+            inFixedValues->incomingValue[FWPS_FIELD_DATAGRAM_DATA_V6_IP_REMOTE_PORT].value.uint16);
+        RtlCopyMemory(&rsin6->sin6_addr,
+            inFixedValues->incomingValue[FWPS_FIELD_DATAGRAM_DATA_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16, 16);
+    }
+    OfgEnqueueEvent(&ev);
 }
 
 NTSTATUS OfgUdpInjectPacket(_In_ const OFG_UDP_INJECT_IOCTL* req, _In_ BOOLEAN is_inbound) {

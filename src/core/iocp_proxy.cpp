@@ -1,4 +1,5 @@
 #include "core/iocp_proxy.h"
+#include "core/proc_cache.h"
 
 #ifdef _WIN32
 
@@ -90,7 +91,24 @@ bool query_wfp_redirect_context(SOCKET s, RedirectMetadata& out) {
     out.orig_port = ctx.orig_dst_port;
     std::memcpy(out.orig_ip, ctx.orig_dst_ip, sizeof(out.orig_ip));
     out.pid = ctx.pid;
-    out.process_path_utf8 = utf16_to_utf8(ctx.proc_basename, 64);
+
+    // P0-WFP-03: Prefer full DOS path from (PID, CreateTime)-verified ProcPathCache
+    // (0-syscall lookup_exact first, then query_live_pid); fall back to kernel basename.
+    uint16_t wpath[ProcPathCache::kMaxPathChars]{};
+    bool got_path = false;
+    if (ctx.proc_create_time != 0) {
+        got_path = global_proc_cache().lookup_exact(
+            ctx.pid, ctx.proc_create_time, wpath, static_cast<uint32_t>(ProcPathCache::kMaxPathChars));
+    }
+    if (!got_path) {
+        got_path = global_proc_cache().query_live_pid(
+            ctx.pid, wpath, static_cast<uint32_t>(ProcPathCache::kMaxPathChars));
+    }
+    if (got_path && wpath[0] != 0) {
+        out.process_path_utf8 = utf16_to_utf8(wpath, ProcPathCache::kMaxPathChars);
+    } else {
+        out.process_path_utf8 = utf16_to_utf8(ctx.proc_basename, 64);
+    }
     return true;
 }
 
@@ -616,8 +634,10 @@ struct IocpProxyEngine::Impl {
                 closesocket(accepted);
                 return;
             }
-            uint8_t tmp[kOfgWireFixedBytes + kOfgWireMaxPathBytes];
-            size_t hlen = IocpProxyEngine::encode_ofg_wire_header(meta, tmp, sizeof(tmp));
+            uint8_t tmp[kOfgWireV2FixedBytes + kOfgWireMaxPathBytes];
+            size_t hlen = cfg.has_auth_token
+                ? IocpProxyEngine::encode_ofg_wire_header_v2(meta, cfg.auth_token, tmp, sizeof(tmp))
+                : IocpProxyEngine::encode_ofg_wire_header(meta, tmp, sizeof(tmp));
             if (hlen == 0) {
                 closesocket(upstream);
                 closesocket(accepted);
@@ -886,6 +906,27 @@ size_t IocpProxyEngine::encode_ofg_wire_header(const RedirectMetadata& meta, uin
     return total;
 }
 
+size_t IocpProxyEngine::encode_ofg_wire_header_v2(
+    const RedirectMetadata& meta, const uint8_t auth_token[32], uint8_t* out_buf, size_t cap) {
+    if (!out_buf || !auth_token) return 0;
+    size_t path_len = std::min<size_t>(meta.process_path_utf8.size(), kOfgWireMaxPathBytes);
+    size_t total = kOfgWireV2FixedBytes + path_len;
+    if (cap < total) return 0;
+
+    write_u32_le(out_buf + 0, kOfgWireMagic);
+    write_u16_le(out_buf + 4, kOfgWireVersionAuth);
+    write_u16_le(out_buf + 6, meta.ip_family);
+    write_u16_le(out_buf + 8, meta.orig_port);
+    write_u16_le(out_buf + 10, static_cast<uint16_t>(path_len));
+    write_u32_le(out_buf + 12, meta.pid);
+    std::memcpy(out_buf + 16, meta.orig_ip, 16);
+    std::memcpy(out_buf + 32, auth_token, kOfgWireTokenBytes);
+    if (path_len > 0) {
+        std::memcpy(out_buf + 64, meta.process_path_utf8.data(), path_len);
+    }
+    return total;
+}
+
 bool IocpProxyEngine::start(const IocpProxyConfig& cfg, std::string* err_out) {
     stop();
     impl_->cfg = cfg;
@@ -1089,6 +1130,7 @@ uint16_t IocpProxyEngine::bound_tcp_port() const { return 0; }
 uint16_t IocpProxyEngine::bound_udp_port() const { return 0; }
 IocpProxyStats IocpProxyEngine::stats() const { return {}; }
 size_t IocpProxyEngine::encode_ofg_wire_header(const RedirectMetadata&, uint8_t*, size_t) { return 0; }
+size_t IocpProxyEngine::encode_ofg_wire_header_v2(const RedirectMetadata&, const uint8_t[32], uint8_t*, size_t) { return 0; }
 } // namespace ofg
 
 #endif

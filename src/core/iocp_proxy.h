@@ -22,7 +22,10 @@ namespace ofg {
 //   [32..]   uint8_t  path[path_len]
 inline constexpr uint32_t kOfgWireMagic = 0x5247464FU;
 inline constexpr uint16_t kOfgWireVersion = 1U;
+inline constexpr uint16_t kOfgWireVersionAuth = 2U;
+inline constexpr size_t kOfgWireTokenBytes = 32U;
 inline constexpr size_t kOfgWireFixedBytes = 32U;
+inline constexpr size_t kOfgWireV2FixedBytes = 64U;
 inline constexpr uint16_t kOfgWireMaxPathBytes = 1024U;
 
 struct RedirectMetadata {
@@ -47,8 +50,11 @@ struct IocpProxyConfig {
     uint32_t worker_threads = 1;
     uint32_t accept_pool_size = 16;
 
-    // If true, prepend OFG Redirect Frame v1 header before pumping TCP bytes.
+    // If true, prepend OFG Redirect Frame header before pumping TCP bytes.
+    // When has_auth_token is true, emits OFGR v2 with 32-byte per-session token.
     bool prepend_ofg_header = false;
+    bool has_auth_token = false;
+    uint8_t auth_token[32]{};
     // Optional resolver invoked on AcceptEx completion (falls back to WFP
     // SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT if unset).
     std::function<bool(uintptr_t accepted_socket, RedirectMetadata& out)> metadata_resolver;
@@ -88,6 +94,10 @@ public:
     // Encodes OFG Redirect Frame v1 header into out_buf (must be >= 32 + path_len).
     // Returns encoded byte count, or 0 on error.
     static size_t encode_ofg_wire_header(const RedirectMetadata& meta, uint8_t* out_buf, size_t cap);
+
+    // Encodes OFG Redirect Frame v2 authenticated header (64 + path_len bytes).
+    static size_t encode_ofg_wire_header_v2(
+        const RedirectMetadata& meta, const uint8_t auth_token[32], uint8_t* out_buf, size_t cap);
 
 private:
     struct Impl;

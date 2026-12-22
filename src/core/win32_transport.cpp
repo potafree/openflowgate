@@ -254,6 +254,47 @@ ofg_status_t Win32KernelTransport::submit_verdict(uint64_t classify_id, const of
     return OFG_OK;
 }
 
+ofg_status_t Win32KernelTransport::set_kernel_ruleset(
+    uint32_t default_action, uint32_t flags, const std::vector<OFG_KERNEL_RULE>& rules) {
+    HANDLE h = static_cast<HANDLE>(device_handle_);
+    if (!h) return OFG_ERR_NOT_INITIALIZED;
+    if (rules.size() > 256u) return OFG_ERR_INVALID_ARG;
+
+    std::vector<uint8_t> buf(sizeof(OFG_RULESET_HEADER) + rules.size() * sizeof(OFG_KERNEL_RULE));
+    auto* hdr = reinterpret_cast<OFG_RULESET_HEADER*>(buf.data());
+    hdr->default_action = default_action;
+    hdr->rule_count = static_cast<uint32_t>(rules.size());
+    hdr->flags = flags;
+    hdr->reserved = 0;
+    if (!rules.empty()) {
+        std::memcpy(buf.data() + sizeof(OFG_RULESET_HEADER), rules.data(), rules.size() * sizeof(OFG_KERNEL_RULE));
+    }
+    if (!sync_control_ioctl(h, IOCTL_OFG_SET_RULESET, buf.data(), static_cast<DWORD>(buf.size()), nullptr, 0)) {
+        return OFG_ERR_IO;
+    }
+    return OFG_OK;
+}
+
+ofg_status_t Win32KernelTransport::seed_processes(const std::vector<OFG_SEED_PROC_ITEM>& items) {
+    HANDLE h = static_cast<HANDLE>(device_handle_);
+    if (!h) return OFG_ERR_NOT_INITIALIZED;
+    if (items.empty()) return OFG_OK;
+
+    const size_t max_batch = 512u;
+    for (size_t off = 0; off < items.size(); off += max_batch) {
+        size_t n = std::min(max_batch, items.size() - off);
+        std::vector<uint8_t> buf(sizeof(OFG_SEED_PROCS_HEADER) + n * sizeof(OFG_SEED_PROC_ITEM));
+        auto* hdr = reinterpret_cast<OFG_SEED_PROCS_HEADER*>(buf.data());
+        hdr->count = static_cast<uint32_t>(n);
+        hdr->reserved = 0;
+        std::memcpy(buf.data() + sizeof(OFG_SEED_PROCS_HEADER), &items[off], n * sizeof(OFG_SEED_PROC_ITEM));
+        if (!sync_control_ioctl(h, IOCTL_OFG_SEED_PROCESSES, buf.data(), static_cast<DWORD>(buf.size()), nullptr, 0)) {
+            return OFG_ERR_IO;
+        }
+    }
+    return OFG_OK;
+}
+
 ofg_status_t Win32KernelTransport::query_process_path(uint32_t pid, uint16_t* out_utf16, uint32_t buf_chars) {
     HANDLE h = static_cast<HANDLE>(device_handle_);
     if (!h) return OFG_ERR_NOT_INITIALIZED;

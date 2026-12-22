@@ -29,6 +29,8 @@ public:
     void close();
 
     ofg_status_t submit_verdict(uint64_t classify_id, const ofg_verdict_t& verdict);
+    ofg_status_t set_kernel_ruleset(uint32_t default_action, uint32_t flags, const std::vector<OFG_KERNEL_RULE>& rules);
+    ofg_status_t seed_processes(const std::vector<OFG_SEED_PROC_ITEM>& items);
     ofg_status_t query_process_path(uint32_t pid, uint16_t* out_utf16, uint32_t buf_chars);
     ofg_status_t get_stats(OFG_KERNEL_STATS* out_stats);
 

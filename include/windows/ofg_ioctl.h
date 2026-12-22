@@ -69,6 +69,21 @@ typedef enum _OFG_EVENT_TYPE {
 
 #pragma pack(push, 8)
 
+#define OFG_MAX_USER_SID_BYTES       68U
+
+typedef enum _OFG_KERNEL_RULE_ACTION {
+    OFG_KRULE_PERMIT        = 0,
+    OFG_KRULE_BLOCK         = 1,
+    OFG_KRULE_REDIRECT_FAST = 2,
+    OFG_KRULE_SYNC_VERDICT  = 3
+} OFG_KERNEL_RULE_ACTION;
+
+typedef enum _OFG_KERNEL_MATCH_KIND {
+    OFG_KMATCH_ANY         = 0,
+    OFG_KMATCH_PID         = 1,
+    OFG_KMATCH_BASENAME_CI = 2
+} OFG_KERNEL_MATCH_KIND;
+
 typedef struct _OFG_EXEMPT_PID {
     uint32_t pid;
     uint32_t reserved;
@@ -84,9 +99,38 @@ typedef struct _OFG_SESSION_CONFIG {
     uint16_t       local_tcp_v4_port;
     uint16_t       local_tcp_v6_port;
     uint32_t       exempt_pid_count;
-    uint32_t       reserved;
+    uint32_t       target_user_sid_len; /* 0 = all users; >0 = restrict to this binary SID (P0-SEC-02) */
     OFG_EXEMPT_PID exempt_pids[16];
+    uint8_t        target_user_sid[OFG_MAX_USER_SID_BYTES];
+    uint32_t       reserved_tail;
 } OFG_SESSION_CONFIG;
+
+typedef struct _OFG_KERNEL_RULE {
+    uint16_t action;          /* OFG_KERNEL_RULE_ACTION */
+    uint8_t  protocol;        /* 0=ANY, 6=TCP, 17=UDP */
+    uint8_t  match_kind;      /* OFG_KERNEL_MATCH_KIND */
+    uint32_t pid;
+    uint16_t basename_ci[64]; /* lowercase UTF-16 basename (e.g. L"curl.exe") */
+} OFG_KERNEL_RULE;
+
+typedef struct _OFG_RULESET_HEADER {
+    uint32_t default_action;  /* OFG_KERNEL_RULE_ACTION */
+    uint32_t rule_count;      /* <= 256 */
+    uint32_t flags;           /* bit 0: follow_children */
+    uint32_t reserved;
+} OFG_RULESET_HEADER;
+
+typedef struct _OFG_SEED_PROC_ITEM {
+    uint32_t pid;
+    uint32_t parent_pid;
+    uint64_t create_time_100ns;
+    uint16_t basename[64];
+} OFG_SEED_PROC_ITEM;
+
+typedef struct _OFG_SEED_PROCS_HEADER {
+    uint32_t count;
+    uint32_t reserved;
+} OFG_SEED_PROCS_HEADER;
 
 /* Fixed 200-byte context attached via FwpsApplyModifiedLayerData0 (zero implicit padding) */
 typedef struct _OFG_REDIRECT_CONTEXT {

@@ -55,16 +55,15 @@ if(WIN32)
     target_link_libraries(nfapi PRIVATE ws2_32 advapi32)
 endif()
 
-# Minimal privileged daemon (ofg_service.exe) with native IOCP relay
+# Minimal privileged daemon (ofg_service.exe) with native IOCP relay & control pipe
 add_executable(ofg_service
     src/service/ofg_service.cpp
-    src/core/iocp_proxy.cpp
 )
 target_include_directories(ofg_service PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(ofg_service PRIVATE ofg ws2_32)
+target_link_libraries(ofg_service PRIVATE ofg_core ws2_32 advapi32)
 
 # Pure C17 compile-time & runtime ABI layout verification
 add_executable(ofg_abi_c17_test
@@ -96,13 +95,12 @@ target_link_libraries(ofg_bench PRIVATE ofg_core ws2_32 psapi)
 # Tier-B real kernel WFP driver verification suite (runs inside isolated Test-Signing VM)
 add_executable(ofg_tier_b_kernel_test
     tests/tier_b_kernel_test.cpp
-    src/core/iocp_proxy.cpp
 )
 target_include_directories(ofg_tier_b_kernel_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(ofg_tier_b_kernel_test PRIVATE ofg ws2_32)
+target_link_libraries(ofg_tier_b_kernel_test PRIVATE ofg_core ws2_32 advapi32)
 
 enable_testing()
 add_test(NAME ofg_abi_c17_test COMMAND ofg_abi_c17_test)

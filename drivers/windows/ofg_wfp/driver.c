@@ -136,6 +136,7 @@ static VOID OfgEvtDriverUnload(_In_ WDFDRIVER Driver) {
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath) {
     RtlZeroMemory(&g_Ofg, sizeof(g_Ofg));
     KeInitializeSpinLock(&g_Ofg.config_lock);
+    KeInitializeSpinLock(&g_Ofg.rule_lock);
     KeInitializeSpinLock(&g_Ofg.proc_lock);
     KeInitializeSpinLock(&g_Ofg.pend_lock);
     KeInitializeSpinLock(&g_Ofg.event_lock);

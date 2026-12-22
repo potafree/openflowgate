@@ -17,6 +17,7 @@ VOID OfgTriggerFailOpen(_In_ BOOLEAN purge_pending_irps) {
     }
     OfgDrainPendingClassifiesPermit();
     OfgClearQueuedEvents();
+    OfgUdpClearEndpoints();
 }
 
 static VOID OfgEvtFileCreate(
@@ -102,6 +103,9 @@ static VOID OfgEvtIoDeviceControl(
             if (g_Ofg.session_cfg.exempt_pid_count > 16) {
                 g_Ofg.session_cfg.exempt_pid_count = 16;
             }
+            if (g_Ofg.session_cfg.target_user_sid_len > OFG_MAX_USER_SID_BYTES) {
+                g_Ofg.session_cfg.target_user_sid_len = OFG_MAX_USER_SID_BYTES;
+            }
             KeReleaseInStackQueuedSpinLock(&lqh);
 
             OfgWatchdogTouch();
@@ -112,8 +116,77 @@ static VOID OfgEvtIoDeviceControl(
 
         case IOCTL_OFG_SESSION_STOP: {
             InterlockedExchange(&g_Ofg.session_state, OFG_STATE_STANDBY);
+            {
+                KLOCK_QUEUE_HANDLE rlqh;
+                KeAcquireInStackQueuedSpinLock(&g_Ofg.rule_lock, &rlqh);
+                g_Ofg.ruleset_active = 0;
+                g_Ofg.ruleset_count = 0;
+                KeReleaseInStackQueuedSpinLock(&rlqh);
+            }
             OfgDrainPendingClassifiesPermit();
             OfgClearQueuedEvents();
+            OfgUdpClearEndpoints();
+            status = STATUS_SUCCESS;
+            break;
+        }
+
+        case IOCTL_OFG_SET_RULESET: {
+            OFG_RULESET_HEADER* hdr = NULL;
+            size_t actual_len = 0;
+            if (InputBufferLength < sizeof(OFG_RULESET_HEADER)) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(OFG_RULESET_HEADER), (PVOID*)&hdr, &actual_len);
+            if (!NT_SUCCESS(status)) break;
+            if (hdr->rule_count > OFG_MAX_RULES) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            size_t need = sizeof(OFG_RULESET_HEADER) + (size_t)hdr->rule_count * sizeof(OFG_KERNEL_RULE);
+            if (actual_len < need) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            const OFG_KERNEL_RULE* rules = (const OFG_KERNEL_RULE*)(hdr + 1);
+            KLOCK_QUEUE_HANDLE rlqh;
+            KeAcquireInStackQueuedSpinLock(&g_Ofg.rule_lock, &rlqh);
+            g_Ofg.ruleset_default_action = hdr->default_action;
+            g_Ofg.ruleset_flags = hdr->flags;
+            g_Ofg.ruleset_count = hdr->rule_count;
+            if (hdr->rule_count > 0) {
+                RtlCopyMemory(g_Ofg.ruleset, rules, (size_t)hdr->rule_count * sizeof(OFG_KERNEL_RULE));
+            }
+            g_Ofg.ruleset_active = 1;
+            KeReleaseInStackQueuedSpinLock(&rlqh);
+            OfgWatchdogTouch();
+            status = STATUS_SUCCESS;
+            break;
+        }
+
+        case IOCTL_OFG_SEED_PROCESSES: {
+            OFG_SEED_PROCS_HEADER* hdr = NULL;
+            size_t actual_len = 0;
+            if (InputBufferLength < sizeof(OFG_SEED_PROCS_HEADER)) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(OFG_SEED_PROCS_HEADER), (PVOID*)&hdr, &actual_len);
+            if (!NT_SUCCESS(status)) break;
+            if (hdr->count > 2048U) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            size_t need = sizeof(OFG_SEED_PROCS_HEADER) + (size_t)hdr->count * sizeof(OFG_SEED_PROC_ITEM);
+            if (actual_len < need) {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            const OFG_SEED_PROC_ITEM* items = (const OFG_SEED_PROC_ITEM*)(hdr + 1);
+            for (uint32_t i = 0; i < hdr->count; ++i) {
+                OfgProcSeedProcess(&items[i]);
+            }
+            OfgWatchdogTouch();
             status = STATUS_SUCCESS;
             break;
         }
