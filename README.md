@@ -7,8 +7,6 @@
 
 Non-target traffic is permitted in the kernel and never touches user mode; only whitelisted applications are redirected to the proxy. No TUN adapter, no user-space TCP/IP stack.
 
-> **简明中文概览**：OpenFlowGate 是 potafree LLC 的洁净室（clean-room）按应用透明分流引擎。内核态 KMDF WFP 驱动对非目标进程直接放行（快路径，零用户态开销），仅将白名单进程的连接重定向到基于 IOCP 的零拷贝代理。提供 `nfapi.dll` 兼容垫片，驱动支持 HVCI、NX 池，进程被强杀后 `<100ms` 自动 Fail-Open。实测数据见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
-
 ## Features
 
 - **Kernel fast path** – WFP `ALE_CONNECT_REDIRECT` callouts decide per process; non-target flows are PERMITted with zero user-mode cost.
