@@ -1,7 +1,22 @@
-# OpenFlowGate Trademark & Official Driver Identity Policy (GPLv3 Section 7)
+# Trademark and Interoperability Guidance
 
-Pursuant to Section 7(c) and 7(e) of the GNU General Public License v3.0:
+This document is a trademark policy and a set of interoperability requests. It is **not** an additional term of the GNU General Public License. It does not restrict any right the GPL grants you: you may use, study, modify, build, and redistribute the source code under `GPL-3.0-or-later` without asking permission.
 
-1. Neither the `GPL-3.0-or-later` license nor this repository grants any rights to use the trademarks, trade names, service marks, or logos of **potafree LLC**, **OpenFlowGate**, or **Laclune**.
-2. Modified versions of the Windows kernel driver (`ofg_wfp.sys`) distributed by third parties MUST change the driver service name (do not reuse `ofg_wfp`), device symbolic link (`\\.\OpenFlowGate`), and WFP Provider/Sublayer GUIDs in order to prevent service-name collision with official signed builds installed on end-user machines.
-3. Official EV/WHCP-signed driver binaries are distributed exclusively through official `potafree LLC` channels and authorized commercial licensees.
+## Names covered
+
+"OpenFlowGate" and "potafree" are names used by the project maintainers. No trademark license is granted by the source license. Truthful, nominative references (for example "compatible with OpenFlowGate" or "based on OpenFlowGate") are fine.
+
+## Please do not
+
+- present a modified build as an official OpenFlowGate release, or imply endorsement by the maintainers;
+- use the project name or logos as the name of a different product.
+
+## Interoperability requests for derived drivers
+
+If you distribute a modified Windows kernel driver, it can collide on a machine with an officially signed `ofg_wfp.sys` build if both use the same identifiers. To avoid that, we ask that a modified driver use its own:
+
+- driver service name (instead of `ofg_wfp`),
+- device symbolic link (instead of `\\.\OpenFlowGate`),
+- WFP provider, sublayer, and callout GUIDs.
+
+This is a request to avoid breaking users' machines, not a license condition. Official signed binaries, if and when they exist, will be published only on the project's own release pages.

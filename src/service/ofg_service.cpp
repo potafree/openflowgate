@@ -1,20 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/iocp_proxy.h"
 #include "core/win32_transport.h"
 #include "openflowgate/ofg_api.h"
 #include "windows/ofg_ioctl.h"
 
+#include <winsock2.h>
 #include <windows.h>
+#include <iphlpapi.h>
 #include <sddl.h>
 #include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -60,7 +65,8 @@ bool hex_to_bytes(const std::string& hex, uint8_t* out, size_t expected_len) {
     return true;
 }
 
-// Minimal dependency-free JSON extractors for single-line NDJSON control commands
+// Minimal dependency-free JSON extractors for single-line NDJSON control commands.
+// The control pipe is local and ACL-restricted; these helpers are not a general JSON parser.
 std::string json_get_string(const std::string& json, const char* key) {
     std::string pat = std::string("\"") + key + "\"";
     size_t pos = json.find(pat);
@@ -141,34 +147,94 @@ uint64_t query_process_create_time(DWORD pid) {
     return out;
 }
 
-// Extract the authoritative binary user SID directly from the connecting pipe client's kernel token
+// Binary user SID of an existing process token. Used only to compare ownership of a
+// loopback listener / exempted process with the already-authenticated pipe caller; it is
+// never used to establish the caller's identity.
 bool query_process_user_sid(DWORD pid, uint8_t out_sid[OFG_MAX_USER_SID_BYTES], uint32_t& out_len) {
     out_len = 0;
     HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hp) return false;
     HANDLE htok = nullptr;
-    if (!OpenProcessToken(hp, TOKEN_QUERY, &htok)) {
-        CloseHandle(hp);
-        return false;
-    }
-    DWORD needed = 0;
-    GetTokenInformation(htok, TokenUser, nullptr, 0, &needed);
-    std::vector<uint8_t> buf(needed);
     bool ok = false;
-    if (needed > 0 && GetTokenInformation(htok, TokenUser, buf.data(), needed, &needed)) {
-        auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
-        if (tu->User.Sid && IsValidSid(tu->User.Sid)) {
-            DWORD len = GetLengthSid(tu->User.Sid);
-            if (len > 0 && len <= OFG_MAX_USER_SID_BYTES) {
-                std::memcpy(out_sid, tu->User.Sid, len);
-                out_len = len;
-                ok = true;
-            }
-        }
+    if (OpenProcessToken(hp, TOKEN_QUERY, &htok)) {
+        ok = ofg::query_token_user_sid(htok, out_sid, out_len);
+        CloseHandle(htok);
     }
-    CloseHandle(htok);
     CloseHandle(hp);
     return ok;
+}
+
+// Identity of a pipe client, taken from the kernel-maintained impersonation token.
+struct ClientIdentity {
+    bool valid = false;
+    bool is_admin = false;
+    uint8_t sid[OFG_MAX_USER_SID_BYTES]{};
+    uint32_t sid_len = 0;
+    DWORD pid = 0; // informational only (exemption / liveness), never used for authorization
+
+    bool same_user(const uint8_t* other, uint32_t other_len) const {
+        return valid && other_len == sid_len && other_len > 0 && std::memcmp(sid, other, sid_len) == 0;
+    }
+};
+
+// Must be called after the client has written at least once (ImpersonateNamedPipeClient requirement).
+// Fail-closed: any failure yields valid == false.
+ClientIdentity identify_pipe_client(HANDLE pipe) {
+    ClientIdentity id;
+    ULONG pid = 0;
+    if (GetNamedPipeClientProcessId(pipe, &pid)) id.pid = pid;
+
+    if (!ImpersonateNamedPipeClient(pipe)) return id;
+
+    HANDLE tok = nullptr;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok)) {
+        if (ofg::query_token_user_sid(tok, id.sid, id.sid_len)) {
+            id.valid = true;
+            SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+            PSID admins = nullptr;
+            if (AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                                         0, 0, 0, 0, 0, 0, &admins)) {
+                BOOL member = FALSE;
+                // NULL token: evaluated against the impersonated thread token.
+                if (CheckTokenMembership(nullptr, admins, &member)) id.is_admin = (member != FALSE);
+                FreeSid(admins);
+            }
+        }
+        CloseHandle(tok);
+    }
+
+    if (!RevertToSelf()) {
+        // Continuing while impersonating an arbitrary client would be unsafe.
+        std::fprintf(stderr, "ofg-service: RevertToSelf failed (%lu); aborting\n", GetLastError());
+        std::abort();
+    }
+    return id;
+}
+
+// Collects the owner PIDs of every IPv4 TCP listener bound to `port` on loopback / any address.
+bool find_listener_owners(uint16_t port, std::vector<DWORD>& pids) {
+    pids.clear();
+    std::vector<uint8_t> buf(16 * 1024);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        DWORD size = static_cast<DWORD>(buf.size());
+        DWORD rc = GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if (rc == ERROR_INSUFFICIENT_BUFFER) {
+            buf.resize(size + 4096);
+            continue;
+        }
+        if (rc != NO_ERROR) return false;
+        auto* table = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+            const auto& row = table->table[i];
+            const uint16_t lport = ntohs(static_cast<u_short>(row.dwLocalPort));
+            if (lport != port) continue;
+            if (row.dwLocalAddr == htonl(INADDR_LOOPBACK) || row.dwLocalAddr == 0) {
+                pids.push_back(row.dwOwningPid);
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 std::vector<OFG_SEED_PROC_ITEM> enumerate_running_processes() {
@@ -214,6 +280,15 @@ void fill_rule_basename_ci(const std::string& raw, uint16_t dst[64]) {
     dst[n] = 0;
 }
 
+const char* kernel_state_name(uint32_t st) {
+    switch (st) {
+        case OFG_STATE_ACTIVE:    return "ready";
+        case OFG_STATE_FAIL_OPEN: return "fail-open";
+        case OFG_STATE_STANDBY:   return "standby";
+        default:                  return "unknown";
+    }
+}
+
 struct ControlState {
     std::mutex mu;
     ofg::IocpProxyEngine proxy;
@@ -222,25 +297,71 @@ struct ControlState {
     HANDLE watched_client = nullptr;
     std::atomic<uint64_t> udp_events{0};
 
+    // Session owner (binary SID of the pipe client that configured the session).
+    uint8_t owner_sid[OFG_MAX_USER_SID_BYTES]{};
+    uint32_t owner_sid_len = 0;
+
+    // State needed to rebuild the kernel session after a Fail-Open / driver restart.
+    uint32_t saved_default_action = OFG_KRULE_PERMIT;
+    uint32_t saved_ruleset_flags = 0;
+    std::vector<OFG_KERNEL_RULE> saved_rules;
+    std::chrono::steady_clock::time_point last_recovery_attempt{};
+    uint64_t recoveries = 0;
+
     void stop_locked() {
         transport.close();
         proxy.stop();
         active = false;
+        owner_sid_len = 0;
+        std::memset(owner_sid, 0, sizeof(owner_sid));
+        saved_rules.clear();
         if (watched_client) {
             CloseHandle(watched_client);
             watched_client = nullptr;
         }
     }
 
-    void check_client_alive() {
+    bool caller_may_manage(const ClientIdentity& id) const {
+        if (!active) return true;
+        if (id.is_admin) return true;
+        return id.same_user(owner_sid, owner_sid_len);
+    }
+
+    // Reopens the kernel session and re-pushes seed + ruleset. Caller holds mu.
+    bool recover_locked() {
+        ofg_status_t st = transport.reopen();
+        if (st != OFG_OK) return false;
+        transport.seed_processes(enumerate_running_processes());
+        if (transport.set_kernel_ruleset(saved_default_action, saved_ruleset_flags, saved_rules) != OFG_OK) {
+            transport.close();
+            return false;
+        }
+        ++recoveries;
+        return true;
+    }
+
+    // Runs periodically from a dedicated thread: owner liveness and kernel session health.
+    void maintenance() {
         std::lock_guard<std::mutex> lk(mu);
-        if (active && watched_client && WaitForSingleObject(watched_client, 0) == WAIT_OBJECT_0) {
+        if (!active) return;
+        if (watched_client && WaitForSingleObject(watched_client, 0) == WAIT_OBJECT_0) {
             std::fprintf(stderr, "ofg-service: owner process exited; tearing down WFP session\n");
             stop_locked();
+            return;
+        }
+        if (transport.session_lost()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_recovery_attempt < std::chrono::milliseconds(500)) return;
+            last_recovery_attempt = now;
+            std::fprintf(stderr, "ofg-service: kernel session lost (state=%u); attempting recovery\n",
+                         transport.last_kernel_state());
+            if (!recover_locked()) {
+                std::fprintf(stderr, "ofg-service: recovery failed; will retry\n");
+            }
         }
     }
 
-    std::string handle_command(const std::string& line, DWORD client_pid) {
+    std::string handle_command(const std::string& line, const ClientIdentity& id) {
         std::string cmd = json_get_string(line, "cmd");
         std::lock_guard<std::mutex> lk(mu);
 
@@ -248,18 +369,34 @@ struct ControlState {
             auto pstats = proxy.stats();
             OFG_KERNEL_STATS kst{};
             bool k_ok = active && (transport.get_stats(&kst) == OFG_OK);
-            char buf[512];
+            const char* drv = "standby";
+            if (active) drv = k_ok ? kernel_state_name(kst.session_state) : "unavailable";
+            char buf[640];
             std::snprintf(buf, sizeof(buf),
                 "{\"ok\":true,\"wfpDriver\":\"%s\",\"active\":%s,\"proxyPort\":%u,"
-                "\"tcpSessions\":%llu,\"tcpBytes\":%llu,\"udpEvents\":%llu,\"kernelPoolBytes\":%llu}\n",
-                (active && k_ok) ? "ready" : "standby",
+                "\"tcpSessions\":%llu,\"tcpBytes\":%llu,\"udpEvents\":%llu,\"kernelPoolBytes\":%llu,"
+                "\"recoveries\":%llu}\n",
+                drv,
                 active ? "true" : "false",
                 static_cast<unsigned>(proxy.bound_tcp_port()),
                 static_cast<unsigned long long>(pstats.total_tcp_sessions),
                 static_cast<unsigned long long>(pstats.total_tcp_bytes),
                 static_cast<unsigned long long>(udp_events.load()),
-                static_cast<unsigned long long>(k_ok ? kst.total_pool_bytes : 0));
+                static_cast<unsigned long long>(k_ok ? kst.total_pool_bytes : 0),
+                static_cast<unsigned long long>(recoveries));
             return buf;
+        }
+
+        if (cmd != "stop" && cmd != "configure") {
+            return "{\"ok\":false,\"error\":\"unknown-command\"}\n";
+        }
+
+        // Fail closed: a caller whose identity could not be established may not change the session.
+        if (!id.valid) {
+            return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"identity-unavailable\"}\n";
+        }
+        if (!caller_may_manage(id)) {
+            return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"not-session-owner\"}\n";
         }
 
         if (cmd == "stop") {
@@ -267,119 +404,212 @@ struct ControlState {
             return "{\"ok\":true,\"wfpDriver\":\"stopped\"}\n";
         }
 
-        if (cmd == "configure") {
-            stop_locked();
+        // cmd == "configure"
+        std::string redir = json_get_string(line, "wfpRedir");
+        std::string tok_hex = json_get_string(line, "authTokenHex");
+        std::string semantics = json_get_string(line, "semantics");
+        bool follow_children = json_get_bool(line, "followChildren", true);
+        auto apps = json_get_string_array(line, "apps");
 
-            std::string redir = json_get_string(line, "wfpRedir");
-            std::string tok_hex = json_get_string(line, "authTokenHex");
-            std::string semantics = json_get_string(line, "semantics");
-            bool follow_children = json_get_bool(line, "followChildren", true);
-            auto apps = json_get_string_array(line, "apps");
-
-            std::string uhost;
-            uint16_t uport = 0;
-            if (!parse_host_port(redir, uhost, uport) || uhost != "127.0.0.1") {
-                return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"invalid-wfpredir\"}\n";
-            }
-            uint8_t tok[32]{};
-            if (!hex_to_bytes(tok_hex, tok, 32)) {
-                return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"invalid-auth-token\"}\n";
-            }
-
-            // 1. Start ZeroBuf-IOCP relay with OFGR v2 authentication
-            ofg::IocpProxyConfig pcfg{};
-            pcfg.listen_host = "127.0.0.1";
-            pcfg.tcp_listen_port = 0;
-            pcfg.upstream_host = "127.0.0.1";
-            pcfg.upstream_tcp_port = uport;
-            pcfg.worker_threads = 1;
-            pcfg.prepend_ofg_header = true;
-            pcfg.has_auth_token = true;
-            std::memcpy(pcfg.auth_token, tok, 32);
-
-            std::string perr;
-            if (!proxy.start(pcfg, &perr)) {
-                return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"iocp-start-failed\"}\n";
-            }
-
-            // 2. Build kernel session config with P0-SEC-02 caller SID isolation & exempt PIDs
-            OFG_SESSION_CONFIG scfg{};
-            scfg.abi_version = OFG_ABI_VERSION;
-            scfg.mode_flags = (1U << 0) | (1U << 2); /* TCP + UDP datagram */
-            scfg.target_proxy_pid = GetCurrentProcessId();
-            scfg.heartbeat_timeout_ms = 90;
-            scfg.verdict_timeout_ms = 50;
-            scfg.local_tcp_v4_port = proxy.bound_tcp_port();
-            scfg.exempt_pid_count = 0;
-
-            scfg.exempt_pids[scfg.exempt_pid_count].pid = GetCurrentProcessId();
-            scfg.exempt_pids[scfg.exempt_pid_count].create_time_100ns = query_process_create_time(GetCurrentProcessId());
-            scfg.exempt_pid_count++;
-
-            if (client_pid != 0 && client_pid != GetCurrentProcessId()) {
-                scfg.exempt_pids[scfg.exempt_pid_count].pid = client_pid;
-                scfg.exempt_pids[scfg.exempt_pid_count].create_time_100ns = query_process_create_time(client_pid);
-                scfg.exempt_pid_count++;
-                query_process_user_sid(client_pid, scfg.target_user_sid, scfg.target_user_sid_len);
-                watched_client = OpenProcess(SYNCHRONIZE, FALSE, client_pid);
-            }
-
-            ofg_callbacks_t cbs{};
-            cbs.on_udp_created = [](void* ud, const ofg_conn_info_t*) {
-                reinterpret_cast<ControlState*>(ud)->udp_events.fetch_add(1, std::memory_order_relaxed);
-            };
-
-            ofg_status_t st = transport.open(scfg, cbs, this);
-            if (st != OFG_OK) {
-                stop_locked();
-                return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"driver-open-failed\"}\n";
-            }
-
-            // 3. Seed currently running processes so already-open apps match immediately
-            auto procs = enumerate_running_processes();
-            transport.seed_processes(procs);
-
-            // 4. Push kernel fast-path ruleset (0 userland RTT on TCP connect!)
-            bool is_blacklist = (semantics == "blacklist");
-            uint32_t default_action = is_blacklist ? OFG_KRULE_REDIRECT_FAST : OFG_KRULE_PERMIT;
-            uint32_t rule_action = is_blacklist ? OFG_KRULE_PERMIT : OFG_KRULE_REDIRECT_FAST;
-
-            std::vector<OFG_KERNEL_RULE> rules;
-            rules.reserve(std::min<size_t>(apps.size(), 256));
-            for (const auto& app : apps) {
-                if (rules.size() >= 256) break;
-                OFG_KERNEL_RULE r{};
-                r.action = static_cast<uint16_t>(rule_action);
-                r.protocol = 0; /* TCP + UDP */
-                r.match_kind = OFG_KMATCH_BASENAME_CI;
-                fill_rule_basename_ci(app, r.basename_ci);
-                if (r.basename_ci[0] != 0) rules.push_back(r);
-            }
-
-            if (transport.set_kernel_ruleset(default_action, follow_children ? 1U : 0U, rules) != OFG_OK) {
-                stop_locked();
-                return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"ruleset-failed\"}\n";
-            }
-
-            active = true;
-            char buf[256];
-            std::snprintf(buf, sizeof(buf),
-                "{\"ok\":true,\"wfpDriver\":\"ready\",\"proxyPort\":%u,\"seededProcs\":%zu,\"ruleCount\":%zu}\n",
-                static_cast<unsigned>(proxy.bound_tcp_port()), procs.size(), rules.size());
-            return buf;
+        std::string uhost;
+        uint16_t uport = 0;
+        if (!parse_host_port(redir, uhost, uport) || uhost != "127.0.0.1") {
+            return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"invalid-wfpredir\"}\n";
+        }
+        uint8_t tok[32]{};
+        if (!hex_to_bytes(tok_hex, tok, 32)) {
+            return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"invalid-auth-token\"}\n";
         }
 
-        return "{\"ok\":false,\"error\":\"unknown-command\"}\n";
+        // The redirect target must be a loopback listener owned by the caller's own user, so one
+        // user cannot steer another user's (or SYSTEM's) redirected traffic to a port they control.
+        std::vector<DWORD> listener_pids;
+        if (!find_listener_owners(uport, listener_pids) || listener_pids.empty()) {
+            return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"redir-listener-not-found\"}\n";
+        }
+        for (DWORD lp : listener_pids) {
+            uint8_t lsid[OFG_MAX_USER_SID_BYTES]{};
+            uint32_t llen = 0;
+            if (!query_process_user_sid(lp, lsid, llen) || !id.same_user(lsid, llen)) {
+                return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"redir-listener-foreign-owner\"}\n";
+            }
+        }
+
+        stop_locked();
+
+        // 1. Start the IOCP relay with OFGR v2 authentication.
+        ofg::IocpProxyConfig pcfg{};
+        pcfg.listen_host = "127.0.0.1";
+        pcfg.tcp_listen_port = 0;
+        pcfg.upstream_host = "127.0.0.1";
+        pcfg.upstream_tcp_port = uport;
+        pcfg.worker_threads = 1;
+        pcfg.prepend_ofg_header = true;
+        pcfg.has_auth_token = true;
+        std::memcpy(pcfg.auth_token, tok, 32);
+
+        std::string perr;
+        if (!proxy.start(pcfg, &perr)) {
+            return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"iocp-start-failed\"}\n";
+        }
+
+        // 2. Kernel session config: restricted to the caller's user SID, never "all users".
+        OFG_SESSION_CONFIG scfg{};
+        scfg.abi_version = OFG_ABI_VERSION;
+        scfg.mode_flags = (1U << 0) | (1U << 2); /* TCP + UDP datagram metadata */
+        scfg.target_proxy_pid = GetCurrentProcessId();
+        scfg.heartbeat_timeout_ms = ofg::Win32KernelTransport::kDefaultHeartbeatTimeoutMs;
+        scfg.verdict_timeout_ms = 50;
+        scfg.local_tcp_v4_port = proxy.bound_tcp_port();
+        scfg.exempt_pid_count = 0;
+        std::memcpy(scfg.target_user_sid, id.sid, id.sid_len);
+        scfg.target_user_sid_len = id.sid_len;
+
+        auto add_exempt = [&](DWORD pid) {
+            if (pid == 0 || scfg.exempt_pid_count >= 16) return;
+            for (uint32_t i = 0; i < scfg.exempt_pid_count; ++i) {
+                if (scfg.exempt_pids[i].pid == pid) return;
+            }
+            scfg.exempt_pids[scfg.exempt_pid_count].pid = pid;
+            scfg.exempt_pids[scfg.exempt_pid_count].create_time_100ns = query_process_create_time(pid);
+            scfg.exempt_pid_count++;
+        };
+        add_exempt(GetCurrentProcessId());
+        // The relay target process must not be redirected into itself under blacklist semantics.
+        for (DWORD lp : listener_pids) add_exempt(lp);
+
+        // The pipe client's PID is used only for exemption and liveness, and only if its token
+        // belongs to the authenticated caller (guards against PID reuse after the client exits).
+        if (id.pid != 0 && id.pid != GetCurrentProcessId()) {
+            uint8_t csid[OFG_MAX_USER_SID_BYTES]{};
+            uint32_t clen = 0;
+            if (query_process_user_sid(id.pid, csid, clen) && id.same_user(csid, clen)) {
+                add_exempt(id.pid);
+                watched_client = OpenProcess(SYNCHRONIZE, FALSE, id.pid);
+            }
+        }
+
+        ofg_callbacks_t cbs{};
+        cbs.on_udp_created = [](void* ud, const ofg_conn_info_t*) {
+            reinterpret_cast<ControlState*>(ud)->udp_events.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        ofg_status_t st = transport.open(scfg, cbs, this);
+        if (st != OFG_OK) {
+            stop_locked();
+            return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"driver-open-failed\"}\n";
+        }
+
+        // 3. Seed currently running processes so already-open apps match immediately.
+        auto procs = enumerate_running_processes();
+        transport.seed_processes(procs);
+
+        // 4. Push the kernel fast-path ruleset.
+        bool is_blacklist = (semantics == "blacklist");
+        uint32_t default_action = is_blacklist ? OFG_KRULE_REDIRECT_FAST : OFG_KRULE_PERMIT;
+        uint32_t rule_action = is_blacklist ? OFG_KRULE_PERMIT : OFG_KRULE_REDIRECT_FAST;
+
+        std::vector<OFG_KERNEL_RULE> rules;
+        rules.reserve(std::min<size_t>(apps.size(), 256));
+        for (const auto& app : apps) {
+            if (rules.size() >= 256) break;
+            OFG_KERNEL_RULE r{};
+            r.action = static_cast<uint16_t>(rule_action);
+            r.protocol = 0; /* TCP + UDP */
+            r.match_kind = OFG_KMATCH_BASENAME_CI;
+            fill_rule_basename_ci(app, r.basename_ci);
+            if (r.basename_ci[0] != 0) rules.push_back(r);
+        }
+
+        const uint32_t rs_flags = follow_children ? 1U : 0U;
+        if (transport.set_kernel_ruleset(default_action, rs_flags, rules) != OFG_OK) {
+            stop_locked();
+            return "{\"ok\":false,\"wfpDriver\":\"unavailable\",\"error\":\"ruleset-failed\"}\n";
+        }
+
+        std::memcpy(owner_sid, id.sid, id.sid_len);
+        owner_sid_len = id.sid_len;
+        saved_default_action = default_action;
+        saved_ruleset_flags = rs_flags;
+        saved_rules = rules;
+        last_recovery_attempt = std::chrono::steady_clock::now();
+        active = true;
+
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+            "{\"ok\":true,\"wfpDriver\":\"ready\",\"proxyPort\":%u,\"seededProcs\":%zu,\"ruleCount\":%zu}\n",
+            static_cast<unsigned>(proxy.bound_tcp_port()), procs.size(), rules.size());
+        return buf;
     }
 };
+
+// Reads one newline-terminated request in chunks under a single total deadline.
+bool read_request_line(HANDLE pipe, std::string& req, DWORD total_timeout_ms) {
+    const ULONGLONG deadline = GetTickCount64() + total_timeout_ms;
+    char chunk[4096];
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return false;
+    bool ok_line = false;
+    while (req.size() < 64 * 1024) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+
+        OVERLAPPED rov{};
+        rov.hEvent = ev;
+        ResetEvent(ev);
+        DWORD got = 0;
+        BOOL rok = ReadFile(pipe, chunk, sizeof(chunk), &got, &rov);
+        if (!rok) {
+            if (GetLastError() != ERROR_IO_PENDING) break;
+            DWORD wait = static_cast<DWORD>(deadline - now);
+            if (WaitForSingleObject(ev, wait) != WAIT_OBJECT_0) {
+                CancelIoEx(pipe, &rov);
+                GetOverlappedResult(pipe, &rov, &got, TRUE); // wait for the cancelled I/O to finish
+                break;
+            }
+            if (!GetOverlappedResult(pipe, &rov, &got, FALSE)) break;
+        }
+        if (got == 0) break;
+        for (DWORD i = 0; i < got; ++i) {
+            if (chunk[i] == '\n') {
+                ok_line = true;
+                break;
+            }
+            req.push_back(chunk[i]);
+            if (req.size() >= 64 * 1024) break;
+        }
+        if (ok_line) break;
+    }
+    CloseHandle(ev);
+    return ok_line || !req.empty();
+}
+
+void write_response(HANDLE pipe, const std::string& resp) {
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return;
+    OVERLAPPED wov{};
+    wov.hEvent = ev;
+    DWORD written = 0;
+    BOOL wok = WriteFile(pipe, resp.data(), static_cast<DWORD>(resp.size()), &written, &wov);
+    if (!wok && GetLastError() == ERROR_IO_PENDING) {
+        if (WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0) {
+            CancelIoEx(pipe, &wov);
+        }
+        GetOverlappedResult(pipe, &wov, &written, TRUE);
+    }
+    CloseHandle(ev);
+    FlushFileBuffers(pipe);
+}
 
 int run_control_pipe_server(const std::string& pipe_name) {
     std::wstring wpipe(pipe_name.begin(), pipe_name.end());
 
-    // Local SYSTEM + Administrators full control; Authenticated Users read/write (no remote clients!)
+    // SYSTEM and Administrators: full control. Interactive users: read/write. No remote clients,
+    // no other logon types (services, network, batch). Per-command authorization is enforced
+    // separately against the session owner.
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", SDDL_REVISION_1, &sd, nullptr)) {
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)", SDDL_REVISION_1, &sd, nullptr)) {
         std::fprintf(stderr, "ofg-service: SDDL init failed (%lu)\n", GetLastError());
         return 6;
     }
@@ -388,94 +618,85 @@ int run_control_pipe_server(const std::string& pipe_name) {
     sa.lpSecurityDescriptor = sd;
     sa.bInheritHandle = FALSE;
 
+    // A single pipe instance is created once with FILE_FLAG_FIRST_PIPE_INSTANCE and reused for every
+    // client (Disconnect + Connect), so there is never a window in which another process could
+    // register the pipe name and receive a client's auth token.
+    HANDLE pipe = CreateNamedPipeW(
+        wpipe.c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1,
+        64 * 1024,
+        64 * 1024,
+        1000,
+        &sa);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr,
+                     "ofg-service: cannot create first pipe instance %s (%lu); another process may own the name\n",
+                     pipe_name.c_str(), GetLastError());
+        LocalFree(sd);
+        return 8;
+    }
+
     ControlState state;
+    std::atomic<bool> maint_stop{false};
+    std::thread maint([&]() {
+        while (!maint_stop.load() && !g_stop.load()) {
+            state.maintenance();
+            for (int i = 0; i < 5 && !maint_stop.load() && !g_stop.load(); ++i) Sleep(50);
+        }
+    });
+
     std::printf("ofg-service: control pipe listening on %s\n", pipe_name.c_str());
     std::fflush(stdout);
 
-    while (!g_stop.load()) {
-        HANDLE pipe = CreateNamedPipeW(
-            wpipe.c_str(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            4,
-            64 * 1024,
-            64 * 1024,
-            1000,
-            &sa);
-        if (pipe == INVALID_HANDLE_VALUE) {
-            Sleep(100);
-            continue;
-        }
-
+    HANDLE conn_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    while (!g_stop.load() && conn_ev) {
         OVERLAPPED ov{};
-        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ov.hEvent = conn_ev;
+        ResetEvent(conn_ev);
         BOOL conn = ConnectNamedPipe(pipe, &ov);
         if (!conn) {
             DWORD err = GetLastError();
             if (err == ERROR_IO_PENDING) {
                 while (!g_stop.load()) {
-                    DWORD w = WaitForSingleObject(ov.hEvent, 200);
-                    if (w == WAIT_OBJECT_0) {
-                        conn = TRUE;
+                    if (WaitForSingleObject(conn_ev, 200) == WAIT_OBJECT_0) {
+                        DWORD ignored = 0;
+                        conn = GetOverlappedResult(pipe, &ov, &ignored, FALSE);
                         break;
                     }
-                    state.check_client_alive();
                 }
                 if (!conn) {
                     CancelIoEx(pipe, &ov);
+                    DWORD ignored = 0;
+                    GetOverlappedResult(pipe, &ov, &ignored, TRUE);
                 }
             } else if (err == ERROR_PIPE_CONNECTED) {
                 conn = TRUE;
+            } else {
+                Sleep(50); // avoid spinning on a persistent error
             }
         }
-        CloseHandle(ov.hEvent);
 
         if (conn && !g_stop.load()) {
-            ULONG client_pid = 0;
-            GetNamedPipeClientProcessId(pipe, &client_pid);
-
             std::string req;
-            char ch = 0;
-            DWORD got = 0;
-            while (req.size() < 64 * 1024) {
-                OVERLAPPED rov{};
-                rov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                BOOL rok = ReadFile(pipe, &ch, 1, &got, &rov);
-                if (!rok && GetLastError() == ERROR_IO_PENDING) {
-                    if (WaitForSingleObject(rov.hEvent, 3000) == WAIT_OBJECT_0) {
-                        rok = GetOverlappedResult(pipe, &rov, &got, FALSE);
-                    } else {
-                        CancelIoEx(pipe, &rov);
-                        rok = FALSE;
-                    }
-                }
-                CloseHandle(rov.hEvent);
-                if (!rok || got == 0) break;
-                if (ch == '\n') break;
-                req.push_back(ch);
+            if (read_request_line(pipe, req, 3000) && !req.empty()) {
+                ClientIdentity id = identify_pipe_client(pipe);
+                std::string resp = state.handle_command(req, id);
+                write_response(pipe, resp);
             }
-
-            if (!req.empty()) {
-                std::string resp = state.handle_command(req, client_pid);
-                OVERLAPPED wov{};
-                wov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                DWORD written = 0;
-                BOOL wok = WriteFile(pipe, resp.data(), static_cast<DWORD>(resp.size()), &written, &wov);
-                if (!wok && GetLastError() == ERROR_IO_PENDING) {
-                    WaitForSingleObject(wov.hEvent, 2000);
-                }
-                CloseHandle(wov.hEvent);
-                FlushFileBuffers(pipe);
-            }
-            DisconnectNamedPipe(pipe);
         }
-        CloseHandle(pipe);
+        DisconnectNamedPipe(pipe);
     }
+    if (conn_ev) CloseHandle(conn_ev);
 
+    maint_stop.store(true);
+    if (maint.joinable()) maint.join();
     {
         std::lock_guard<std::mutex> lk(state.mu);
         state.stop_locked();
     }
+    CloseHandle(pipe);
     LocalFree(sd);
     std::printf("ofg-service: control pipe stopped cleanly\n");
     return 0;
@@ -561,7 +782,7 @@ int main(int argc, char** argv) {
         ofg_session_opts_t opts{};
         opts.abi_version = OFG_ABI_VERSION;
         opts.flags = OFG_SESSION_FLAG_MOCK | OFG_SESSION_FLAG_SYNC_VERDICT | OFG_SESSION_FLAG_UDP_DATAGRAM;
-        opts.heartbeat_timeout_ms = 90;
+        opts.heartbeat_timeout_ms = 1000;
         opts.verdict_timeout_ms = 50;
         opts.service_name = "ofg_wfp";
 
@@ -639,7 +860,7 @@ int main(int argc, char** argv) {
     opts.abi_version = OFG_ABI_VERSION;
     opts.flags = OFG_SESSION_FLAG_SYNC_VERDICT | OFG_SESSION_FLAG_UDP_DATAGRAM;
     if (mock_mode) opts.flags |= OFG_SESSION_FLAG_MOCK;
-    opts.heartbeat_timeout_ms = 90;
+    opts.heartbeat_timeout_ms = 1000;
     opts.verdict_timeout_ms = 50;
     opts.service_name = "ofg_wfp";
 

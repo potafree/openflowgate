@@ -1,32 +1,35 @@
 # Contributing to OpenFlowGate
 
-Thank you for your interest in contributing to **OpenFlowGate**!
+Thank you for your interest in contributing to OpenFlowGate.
 
-## Clean-Room & Licensing Rules (Mandatory)
+## Licensing and clean-room rules (mandatory)
 
-1. **100% Clean-Room Contributions**: Never copy, adapt, or translate code from third-party proprietary or copyleft drivers/redirectors (including NetFilter SDK, WinpkFilter/ProxiFyre, Mullvad `win-split-tunnel`, Safing Portmaster, ProtonVPN CalloutDriver, or Netch). See [CLEANROOM_POLICY.md](CLEANROOM_POLICY.md).
-2. **License & CLA**: All contributions are licensed under **GPL-3.0-or-later** (`LICENSE`) and require agreement to [CLA.md](CLA.md) so the project remains cleanly maintainable and eligible for Microsoft Hardware Developer Program signing.
-3. **Zero Real Secrets / Private Hosts**: Tests and docs must use only RFC 5737 test IPs (`198.51.100.x`, `203.0.113.x`) and `example-*` host/app names.
+1. **Clean-room contributions.** Do not copy, adapt, or translate code from third-party proprietary or copyleft drivers and redirectors. See [CLEANROOM_POLICY.md](CLEANROOM_POLICY.md).
+2. **License.** The project is licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)). By submitting a contribution you agree that it is licensed under the same terms. We ask that every commit carries a `Signed-off-by:` line (`git commit -s`), certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/). No separate contributor agreement is required.
+3. **SPDX headers.** New source files start with `SPDX-License-Identifier: GPL-3.0-or-later`.
+4. **No real secrets or private hosts.** Tests and docs may use only RFC 5737 test addresses (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`), loopback, and `example-*` host/app names.
+5. **English only.** Source, comments, documentation, commit messages and issue text are in English.
 
-## Engineering Standards
+## Engineering standards
 
-- **Kernel Driver (`drivers/windows/ofg_wfp/`)**:
-  - Pure C17, `/W4 /WX`, KMDF 1.31 (min 1.25), `/INTEGRITYCHECK`, `/GUARD:CF`.
-  - Strict HVCI compliance: zero RWX sections, `ExAllocatePool2(POOL_FLAG_NON_PAGED, ...)` only (never `ExAllocatePool`/`ExAllocatePoolWithTag`), hard 16 MiB NX pool cap.
-  - All `classifyFn` / `WDFTIMER` callbacks must be `DISPATCH_LEVEL`-safe (zero paged code or pageable `Rtl*` helpers).
-  - Every kernel PR must pass Driver Verifier `0x0209BB` inside an isolated VM (0 BSOD, 0 pool leaks, `<100ms` Fail-Open SLA).
-- **Userland (`src/`)**:
-  - Pure C++20, MSVC `/W4 /WX /permissive-`, zero thread-per-connection blocking loops (native Windows IOCP only).
+- **Kernel driver (`drivers/windows/ofg_wfp/`)**
+  - C17, `/W4 /WX`, KMDF 1.31, targeting Windows 10 version 2004 and later, `/INTEGRITYCHECK`, `/GUARD:CF`.
+  - HVCI compliance: no RWX sections, `ExAllocatePool2` with non-paged flags only (never `ExAllocatePool` or `ExAllocatePoolWithTag`).
+  - All `classifyFn` and `WDFTIMER` callbacks must be safe at `DISPATCH_LEVEL` (no paged code or pageable `Rtl*` helpers).
+  - Kernel changes should be exercised under Driver Verifier in an isolated VM (include low-resource simulation runs for failure paths).
+- **User mode (`src/`)**
+  - C++20, MSVC `/W4 /WX /permissive-`, `/guard:cf`, no thread-per-connection loops (native Windows IOCP only).
   - Process lookups must verify `(PID, CreateTime)` to prevent PID-reuse aliasing.
+  - Authorization decisions use tokens, never PIDs.
 
-## Local Verification
+## Local verification
 
 ```powershell
-# Tier-A: Build userland + ABI checks + mock-driver fault injection + IOCP tests
-cmake -S . -B build-msvc
+# Tier A: build user mode, ABI checks, mock-driver fault injection, IOCP tests
+cmake -S . -B build-msvc -A x64
 cmake --build build-msvc --config Release --parallel
 ctest --test-dir build-msvc -C Release --output-on-failure
 
-# Tier-A: Build unsigned driver + PE HVCI & NX-Pool static gate (requires WDK 10.0.26100+)
+# Driver build and PE (HVCI / NX pool) gate; requires the WDK
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_wfp_sys.ps1
 ```

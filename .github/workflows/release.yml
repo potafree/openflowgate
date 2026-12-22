@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (MSVC x64)
+        run: cmake -S . -B build-msvc -A x64
+
+      - name: Build Release targets
+        run: cmake --build build-msvc --config Release --parallel
+
+      - name: Run tests
+        run: ctest --test-dir build-msvc -C Release --output-on-failure
+
+      - name: Collect unsigned user-mode artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          foreach ($f in 'ofg_service.exe', 'ofg.dll', 'nfapi.dll') {
+            Copy-Item "build-msvc/Release/$f" dist/
+          }
+          Copy-Item LICENSE, README.md, SECURITY.md dist/
+          $zip = "openflowgate-${env:GITHUB_REF_NAME}-x64-unsigned.zip"
+          Compress-Archive -Path dist/* -DestinationPath $zip
+          (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Out-File -Encoding ascii "$zip.sha256"
+          Get-ChildItem dist | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $_.Name } | Out-File -Encoding ascii SHA256SUMS.txt
+
+      - name: Upload workflow artifact (input for code-signing review)
+        uses: actions/upload-artifact@v4
+        with:
+          name: openflowgate-${{ github.ref_name }}-x64-unsigned
+          path: |
+            openflowgate-*-x64-unsigned.zip
+            openflowgate-*-x64-unsigned.zip.sha256
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${env:GITHUB_REF_NAME}" --title "${env:GITHUB_REF_NAME}" --generate-notes --verify-tag `
+            (Get-ChildItem openflowgate-*-x64-unsigned.zip).FullName `
+            (Get-ChildItem openflowgate-*-x64-unsigned.zip.sha256).FullName `
+            SHA256SUMS.txt

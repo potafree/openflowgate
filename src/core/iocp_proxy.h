@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 #include <atomic>
@@ -8,9 +9,9 @@
 
 namespace ofg {
 
-// Compact binary wire header sent by OpenFlowGate IOCP relay to Laclune Core's
-// loopback wfpredir listener so mihomo receives pre-resolved ProcessPath &
-// original destination in O(1) without calling GetExtendedTcpTable.
+// Compact binary wire header sent by the OpenFlowGate IOCP relay to the downstream
+// proxy core's loopback listener so it receives the pre-resolved process path and
+// original destination without calling GetExtendedTcpTable.
 // Layout (all multi-byte integers little-endian, total = 32 + path_len bytes):
 //   [0..3]   uint32_t magic       = 0x5247464F ('OFGR')
 //   [4..5]   uint16_t version     = 1
@@ -74,7 +75,7 @@ struct IocpProxyStats {
 // Pure native Windows IOCP TCP + UDP proxy relay:
 // - Single shared IOCP handle (CreateIoCompletionPort + GetQueuedCompletionStatusEx)
 // - AcceptEx + ConnectEx + WSARecv/WSASend + WSARecvFrom/WSASendTo
-// - Pooled 16 KiB slab buffers, zero per-chunk heap allocation, zero thread-per-connection
+// - Pooled 64 KiB slab buffers (leased only while a send is back-pressured), zero per-chunk heap allocation, zero thread-per-connection
 class IocpProxyEngine {
 public:
     IocpProxyEngine();

@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 LIBRARY nfapi
 EXPORTS
     nf_init
@@ -26,5 +27,3 @@ EXPORTS
     nf_setIPEventHandler
     nf_ipPostSend
     nf_ipPostReceive
-    ofg_nfapi_test_dispatch_tcp_connect
-    ofg_nfapi_test_dispatch_udp

@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/iocp_proxy.h"
 #include "core/mock_driver.h"
 #include "core/proc_cache.h"
 #include "nfapi_compat/nfapi.h"
+#include "nfapi_shim/nfapi_test_hooks.h"
 #include "openflowgate/ofg_api.h"
 #include "windows/ofg_ioctl.h"
 
@@ -48,11 +50,11 @@ void test_mock_driver_watchdog_and_fault_injection() {
     bad.abi_version = 0xDEADBEEF;
     EXPECT(drv.session_start(bad, 1000) == OFG_ERR_VERSION_MISMATCH);
 
-    // Heartbeat timeout clamped strictly inside [50, 95] ms (<100ms Fail-Open guarantee)
+    // Heartbeat timeout is clamped by the driver contract to [OFG_HEARTBEAT_MIN_MS, OFG_HEARTBEAT_MAX_MS]
     OFG_SESSION_CONFIG cfg{};
     cfg.abi_version = OFG_ABI_VERSION;
     cfg.mode_flags = OFG_SESSION_FLAG_SYNC_VERDICT;
-    cfg.heartbeat_timeout_ms = 5000; // caller requests 5s, kernel clamps to 95ms!
+    cfg.heartbeat_timeout_ms = 60000; // far above the ceiling; clamped to OFG_HEARTBEAT_MAX_MS
     cfg.verdict_timeout_ms = 50;
     cfg.exempt_pid_count = 1;
     cfg.exempt_pids[0].pid = 7777;
@@ -72,14 +74,14 @@ void test_mock_driver_watchdog_and_fault_injection() {
     make_ipv4_sockaddr(local, "192.0.2.10", 54321);
     make_ipv4_sockaddr(remote, "198.51.100.10", 443);
 
-    // Exempt PID (laclune-core / ofg-service) bypasses immediately with PERMIT
+    // Exempt PID (service process and its owning client) bypasses immediately with PERMIT
     bool called = false;
     auto ex_res = drv.simulate_tcp_connect(7777, AF_INET, local, remote, 1010, [&](const ofg_conn_info_t&) {
         called = true;
     });
     EXPECT(!called && ex_res.action == OFG_VERDICT_PERMIT);
 
-    // MA-02: User callback stalls 120ms (>50ms timeout) -> kernel auto-PERMITs and late verdict returns NOT_FOUND
+    // User callback stalls 120ms (>50ms timeout) -> kernel auto-PERMITs and late verdict returns NOT_FOUND
     ofg_status_t late_status = OFG_OK;
     auto slow_res = drv.simulate_tcp_connect(4120, AF_INET, local, remote, 1020, [&](const ofg_conn_info_t& info) {
         ofg_verdict_t v{};
@@ -89,7 +91,7 @@ void test_mock_driver_watchdog_and_fault_injection() {
     EXPECT(slow_res.timed_out && slow_res.action == OFG_VERDICT_PERMIT);
     EXPECT(late_status == OFG_ERR_ENDPOINT_NOT_FOUND);
 
-    // MA-04: Process tree inheritance + PID reuse immunity
+    // Process tree inheritance + PID reuse immunity
     drv.notify_process_create(4100, 100, 100001, L"\\Device\\HarddiskVolume3\\Apps\\example-launcher.exe", 42);
     drv.notify_process_create(4120, 4100, 100002, L"\\Device\\HarddiskVolume3\\Apps\\example-child.exe", 0);
     auto child = drv.lookup_alive_process(4120);
@@ -102,18 +104,19 @@ void test_mock_driver_watchdog_and_fault_injection() {
     EXPECT(reused.has_value() && reused->inherited_rule_id == 0);
     EXPECT(drv.query_process_path(4120).value_or(L"").find(L"example-unrelated.exe") != std::wstring::npos);
 
-    // MA-05: Pool bucket 8 MiB exhaustion degrades gracefully to Fail-Open PERMIT (no crash)
+    // Pool bucket 8 MiB exhaustion degrades gracefully to Fail-Open PERMIT (no crash)
     drv.set_pend_pool_used_for_test(OFG_POOL_CAP_PEND_BYTES);
     auto full_res = drv.simulate_tcp_connect(4120, AF_INET, local, remote, 1030, nullptr);
     EXPECT(full_res.action == OFG_VERDICT_PERMIT);
     EXPECT(drv.stats().pool_failopen_count == 1);
     drv.set_pend_pool_used_for_test(0);
 
-    // MA-03: Heartbeat stall >95ms transitions to FAIL_OPEN (<100ms guarantee)
+    // A heartbeat stall longer than the configured timeout transitions to FAIL_OPEN
+    const uint64_t hb_ms = drv.clamped_heartbeat_timeout_ms();
     drv.heartbeat(1040);
-    drv.tick_watchdog(1100); // 60ms elapsed -> still ACTIVE
+    drv.tick_watchdog(1040 + hb_ms - 1); // just inside the budget -> still ACTIVE
     EXPECT(drv.state() == OFG_STATE_ACTIVE);
-    drv.tick_watchdog(1136); // 96ms elapsed -> FAIL_OPEN!
+    drv.tick_watchdog(1040 + hb_ms + 1); // past the budget -> FAIL_OPEN
     EXPECT(drv.state() == OFG_STATE_FAIL_OPEN);
 
     // Process crash EvtFileCleanup triggers instant FAIL_OPEN
@@ -165,14 +168,13 @@ void NFAPI_CC sim_udp_send(ENDPOINT_ID, const unsigned char*, const char*, int, 
     g_netch.udp_sends.fetch_add(1);
 }
 
-void test_nfapi_dll_exports_and_netch_dropin_flow() {
-    SetEnvironmentVariableW(L"OFG_MOCK_DRIVER", L"1");
-
+// Loads the real nfapi.dll and verifies its export table: every compatibility symbol must resolve,
+// and no test-only entry point may be exported.
+void test_nfapi_dll_export_table() {
     HMODULE dll = LoadLibraryW(L"nfapi.dll");
     EXPECT(dll != nullptr);
     if (!dll) return;
 
-    // Static PE export verification: EVERY Tier-1 + Netch Redirector.dll IAT symbol MUST resolve!
     const char* required_exports[] = {
         "nf_init", "nf_free", "nf_registerDriver", "nf_registerDriverEx", "nf_unRegisterDriver",
         "nf_setOptions", "nf_adjustProcessPriviledges",
@@ -189,23 +191,24 @@ void test_nfapi_dll_exports_and_netch_dropin_flow() {
         if (!p) std::cerr << "  missing export: " << sym << "\n";
         EXPECT(p != nullptr);
     }
+    EXPECT(GetProcAddress(dll, "ofg_nfapi_test_dispatch_tcp_connect") == nullptr);
+    EXPECT(GetProcAddress(dll, "ofg_nfapi_test_dispatch_udp") == nullptr);
 
-    auto p_init = reinterpret_cast<NF_STATUS (NFAPI_CC *)(const char*, PNF_EventHandler)>(GetProcAddress(dll, "nf_init"));
-    auto p_free = reinterpret_cast<void (NFAPI_CC *)(void)>(GetProcAddress(dll, "nf_free"));
-    auto p_add_rule = reinterpret_cast<NF_STATUS (NFAPI_CC *)(PNF_RULE, int)>(GetProcAddress(dll, "nf_addRule"));
-    auto p_del_rules = reinterpret_cast<NF_STATUS (NFAPI_CC *)(void)>(GetProcAddress(dll, "nf_deleteRules"));
     auto p_drv_type = reinterpret_cast<uint32_t (NFAPI_CC *)(void)>(GetProcAddress(dll, "nf_getDriverType"));
-    auto p_disable_tcp = reinterpret_cast<NF_STATUS (NFAPI_CC *)(ENDPOINT_ID)>(GetProcAddress(dll, "nf_tcpDisableFiltering"));
-    auto p_dispatch_tcp = reinterpret_cast<void (NFAPI_CC *)(const ofg_conn_info_t*)>(
-        GetProcAddress(dll, "ofg_nfapi_test_dispatch_tcp_connect"));
-    auto p_dispatch_udp = reinterpret_cast<void (NFAPI_CC *)(uint32_t, const ofg_conn_info_t*, const uint8_t*, const uint8_t*, size_t)>(
-        GetProcAddress(dll, "ofg_nfapi_test_dispatch_udp"));
-
     EXPECT(p_drv_type && p_drv_type() == DT_WFP);
+
+    FreeLibrary(dll);
+    std::cout << "[PASS] test_nfapi_dll_export_table (26/26 symbols resolve, no test-only exports)\n";
+}
+
+// Drives the shim through the statically linked test build (OFG_NFAPI_TESTING), which carries the
+// dispatch bridges that are intentionally absent from nfapi.dll.
+void test_nfapi_shim_event_flow() {
+    SetEnvironmentVariableW(L"OFG_MOCK_DRIVER", L"1");
 
     g_netch.reset();
     make_ipv4_sockaddr(g_netch.redirect_target, "127.0.0.1", 10808);
-    g_netch.disable_tcp = p_disable_tcp;
+    g_netch.disable_tcp = &nf_tcpDisableFiltering;
 
     NF_EventHandler eh{};
     eh.threadStart = sim_thread_start;
@@ -214,8 +217,8 @@ void test_nfapi_dll_exports_and_netch_dropin_flow() {
     eh.udpCreated = sim_udp_created;
     eh.udpSend = sim_udp_send;
 
-    // Netch hardcodes "netfilter2" -> shim routes transparently to "ofg_wfp"
-    EXPECT(p_init("netfilter2", &eh) == NF_STATUS_SUCCESS);
+    // The legacy "netfilter2" driver name is routed to the isolated "ofg_wfp" service.
+    EXPECT(nf_init("netfilter2", &eh) == NF_STATUS_SUCCESS);
     EXPECT(g_netch.thread_starts.load() == 1);
 
     NF_RULE rule{};
@@ -223,9 +226,9 @@ void test_nfapi_dll_exports_and_netch_dropin_flow() {
     rule.direction = NF_D_OUT;
     rule.ip_family = AF_INET;
     rule.filteringFlag = NF_INDICATE_CONNECT_REQUESTS;
-    EXPECT(p_add_rule(&rule, 0) == NF_STATUS_SUCCESS);
+    EXPECT(nf_addRule(&rule, 0) == NF_STATUS_SUCCESS);
 
-    // Dispatch simulated TCP connect for target app (9001) & bypass app (9002)
+    // Simulated TCP connects for a redirected app (9001) and an app that disables filtering (9002)
     ofg_conn_info_t c1{};
     c1.endpoint_id = 501;
     c1.classify_id = 11;
@@ -235,17 +238,16 @@ void test_nfapi_dll_exports_and_netch_dropin_flow() {
     c1.direction = OFG_DIR_OUTBOUND;
     make_ipv4_sockaddr(c1.local_addr, "192.0.2.10", 51001);
     make_ipv4_sockaddr(c1.remote_addr, "198.51.100.10", 443);
-    p_dispatch_tcp(&c1);
+    ofg_nfapi_testing::dispatch_tcp_connect(&c1);
 
     ofg_conn_info_t c2 = c1;
     c2.endpoint_id = 502;
     c2.classify_id = 12;
     c2.process_id = 9002;
-    p_dispatch_tcp(&c2);
+    ofg_nfapi_testing::dispatch_tcp_connect(&c2);
 
     EXPECT(g_netch.tcp_reqs.load() == 2);
 
-    // Dispatch UDP create + send
     ofg_conn_info_t u1{};
     u1.endpoint_id = 701;
     u1.process_id = 9001;
@@ -253,17 +255,24 @@ void test_nfapi_dll_exports_and_netch_dropin_flow() {
     u1.protocol = IPPROTO_UDP;
     make_ipv4_sockaddr(u1.local_addr, "192.0.2.10", 60001);
     const uint8_t payload[] = {'Q', 'U', 'I', 'C'};
-    p_dispatch_udp(4, &u1, nullptr, nullptr, 0);
-    p_dispatch_udp(6, &u1, c1.remote_addr, payload, sizeof(payload));
+    ofg_nfapi_testing::dispatch_udp(4, &u1, nullptr, nullptr, 0);
+    ofg_nfapi_testing::dispatch_udp(6, &u1, c1.remote_addr, payload, sizeof(payload));
     EXPECT(g_netch.udp_creates.load() == 1);
     EXPECT(g_netch.udp_sends.load() == 1);
 
-    EXPECT(p_del_rules() == NF_STATUS_SUCCESS);
-    p_free();
+    EXPECT(nf_deleteRules() == NF_STATUS_SUCCESS);
+    nf_free();
     EXPECT(g_netch.thread_ends.load() == 1);
 
-    FreeLibrary(dll);
-    std::cout << "[PASS] test_nfapi_dll_exports_and_netch_dropin_flow (26/26 IAT symbols verified)\n";
+    // Re-init must not deadlock: nf_init/nf_free release the shim lock before closing the session.
+    EXPECT(nf_init("netfilter2", &eh) == NF_STATUS_SUCCESS);
+    EXPECT(nf_init("netfilter2", &eh) == NF_STATUS_SUCCESS);
+    nf_free();
+
+    // Driver installation is not performed by this library.
+    EXPECT(ofg_driver_install("ofg_wfp", nullptr) == OFG_ERR_NOT_SUPPORTED);
+
+    std::cout << "[PASS] test_nfapi_shim_event_flow\n";
 }
 
 void test_native_iocp_tcp_udp_and_ofg_wire_header() {
@@ -538,7 +547,8 @@ void test_proc_path_cache_pid_reuse_safety() {
 
 int main() {
     test_mock_driver_watchdog_and_fault_injection();
-    test_nfapi_dll_exports_and_netch_dropin_flow();
+    test_nfapi_dll_export_table();
+    test_nfapi_shim_event_flow();
     test_native_iocp_tcp_udp_and_ofg_wire_header();
     test_proc_path_cache_pid_reuse_safety();
     if (g_failures > 0) {

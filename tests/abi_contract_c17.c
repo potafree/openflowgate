@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "nfapi_compat/nfapi.h"
 #include "openflowgate/ofg_api.h"
 #include "windows/ofg_ioctl.h"
@@ -30,6 +31,26 @@ _Static_assert(offsetof(NF_EventHandler, udpSend)           == 13 * sizeof(void*
 
 /* Verify kernel/user IOCTL shared context exact 200-byte zero-padding size */
 _Static_assert(sizeof(OFG_REDIRECT_CONTEXT) == 200, "OFG_REDIRECT_CONTEXT must be exact 200 bytes");
+
+/* Shared kernel/user control-plane structures (pack(8)) */
+_Static_assert(sizeof(OFG_EXEMPT_PID) == 16, "OFG_EXEMPT_PID size");
+_Static_assert(sizeof(OFG_KERNEL_RULE) == 136, "OFG_KERNEL_RULE size");
+_Static_assert(sizeof(OFG_RULESET_HEADER) == 16, "OFG_RULESET_HEADER size");
+_Static_assert(sizeof(OFG_SEED_PROC_ITEM) == 144, "OFG_SEED_PROC_ITEM size");
+_Static_assert(sizeof(OFG_EVENT_BATCH_HDR) == 16, "OFG_EVENT_BATCH_HDR size");
+_Static_assert(sizeof(OFG_EVENT_RECORD) == 96, "OFG_EVENT_RECORD size");
+_Static_assert(offsetof(OFG_KERNEL_STATS, total_pool_bytes) == 40, "OFG_KERNEL_STATS V1 prefix layout");
+_Static_assert(sizeof(OFG_KERNEL_STATS) >= 48, "OFG_KERNEL_STATS must contain the 48-byte V1 prefix");
+_Static_assert(OFG_MAX_USER_SID_BYTES == 68, "binary SID buffer size");
+_Static_assert(offsetof(OFG_SESSION_CONFIG, exempt_pids) % 8 == 0, "exempt_pids must be 8-byte aligned");
+
+/* The explicit all-users opt-in must be a single bit that does not collide with the TCP/UDP mode bits. */
+#ifdef OFG_MODE_FLAG_ALLOW_ALL_USERS
+_Static_assert((OFG_MODE_FLAG_ALLOW_ALL_USERS & (OFG_MODE_FLAG_ALLOW_ALL_USERS - 1U)) == 0U,
+               "OFG_MODE_FLAG_ALLOW_ALL_USERS must be a single bit");
+_Static_assert((OFG_MODE_FLAG_ALLOW_ALL_USERS & ((1U << 0) | (1U << 1) | (1U << 2))) == 0U,
+               "OFG_MODE_FLAG_ALLOW_ALL_USERS must not overlap TCP/SYNC/UDP mode bits");
+#endif
 
 int main(void) {
     printf("[PASS] ofg_abi_c17_test (NF_RULE=%zu, NF_TCP=%zu, NF_UDP=%zu, NF_EventHandler=%zu, OFG_REDIRECT_CONTEXT=%zu)\n",

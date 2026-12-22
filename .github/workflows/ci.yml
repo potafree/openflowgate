@@ -1,4 +1,4 @@
-name: OpenFlowGate Tier-A CI (Windows x64)
+name: CI (Windows x64)
 
 on:
   push:
@@ -6,7 +6,51 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
+  hygiene:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Repository hygiene (English only, allocator, private addresses)
+        shell: pwsh
+        run: |
+          $fail = $false
+          $tracked = git ls-files | Where-Object { $_ -notmatch '\.(png|jpg|ico|cab|sys|dll|exe|pdb)$' }
+
+          # 1. English only: no CJK characters in any tracked text file
+          $cjk = '[\u3000-\u303F\u3400-\u4DBF\u4E00-\u9FFF\uFF00-\uFFEF]'
+          foreach ($f in $tracked) {
+            $hits = Select-String -Path $f -Pattern $cjk -Encoding utf8 -ErrorAction SilentlyContinue
+            if ($hits) { Write-Host "Non-English text: $($hits[0].Path):$($hits[0].LineNumber)"; $fail = $true }
+          }
+
+          # 2. Forbidden pool allocators in driver and shared code (recursive; comment lines ignored)
+          $code = $tracked | Where-Object { $_ -match '^(include|src|drivers|tests|tools|benchmarks)/.*\.(c|h|cpp|inx|inf|ps1)$' }
+          foreach ($f in $code) {
+            $hits = Select-String -Path $f -Pattern 'ExAllocatePoolWithTag|ExAllocatePool\(' -Encoding utf8 |
+                    Where-Object { $_.Line -notmatch '^\s*(//|/\*|\*|#)' }
+            if ($hits) { Write-Host "Forbidden allocator: $($hits[0].Path):$($hits[0].LineNumber)"; $fail = $true }
+          }
+
+          # 3. No private (RFC 1918) addresses in tracked files
+          $priv = '\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b'
+          foreach ($f in $tracked) {
+            $hits = Select-String -Path $f -Pattern $priv -Encoding utf8 -ErrorAction SilentlyContinue
+            if ($hits) { Write-Host "Private address: $($hits[0].Path):$($hits[0].LineNumber)"; $fail = $true }
+          }
+
+          # 4. SPDX header on source files
+          foreach ($f in ($tracked | Where-Object { $_ -match '^(src|include|tests|benchmarks|drivers)/.*\.(c|h|cpp)$' })) {
+            $head = Get-Content -Path $f -TotalCount 3 -Encoding utf8
+            if (-not ($head -match 'SPDX-License-Identifier: GPL-3.0-or-later')) { Write-Host "Missing SPDX header: $f"; $fail = $true }
+          }
+
+          if ($fail) { exit 1 }
+
   windows-tier-a:
     runs-on: windows-latest
     steps:
@@ -18,18 +62,21 @@ jobs:
       - name: Build Release targets (/W4 /WX)
         run: cmake --build build-msvc --config Release --parallel
 
-      - name: Run C17 ABI contract & Tier-A fault-injection / IOCP / ProcCache tests
-        run: |
-          .\build-msvc\Release\ofg_abi_c17_test.exe
-          .\build-msvc\Release\ofg_tier_a_tests.exe
-          .\build-msvc\Release\ofg_service.exe --self-check
-          ctest --test-dir build-msvc -C Release --output-on-failure
+      - name: Run tests (C17 ABI contract and Tier-A, once, via CTest)
+        run: ctest --test-dir build-msvc -C Release --output-on-failure
 
-      - name: Check clean-room & privacy hygiene
-        shell: pwsh
-        run: |
-          $hits = Select-String -Path include\**\*, src\**\*, drivers\**\*, tests\**\* -Pattern 'ExAllocatePoolWithTag|ExAllocatePool\(' -ErrorAction SilentlyContinue
-          if ($hits) {
-            Write-Error "Forbidden non-NX pool allocator found: $hits"
-            exit 1
-          }
+      - name: Service self-check
+        run: .\build-msvc\Release\ofg_service.exe --self-check
+
+      - name: Upload Release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: openflowgate-release-x64
+          path: |
+            build-msvc/Release/ofg_service.exe
+            build-msvc/Release/ofg.dll
+            build-msvc/Release/nfapi.dll
+          if-no-files-found: error
+
+# The kernel driver is not built in CI yet: it needs the WDK and a self-hosted or
+# preconfigured runner. Build and gate it locally with tools/build_wfp_sys.ps1.

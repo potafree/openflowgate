@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "nfapi_compat/nfapi.h"
 #include "openflowgate/ofg_api.h"
+#if defined(OFG_NFAPI_TESTING)
+#include "nfapi_shim/nfapi_test_hooks.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -37,8 +41,8 @@ NF_STATUS map_status(ofg_status_t st) {
 }
 
 const char* route_service_name(const char* requested) {
-    // Transparently route Netch's hardcoded "netfilter2" to our isolated "ofg_wfp" service
-    // so we NEVER overwrite or interfere with any third-party netfilter2.sys on the machine.
+    // Route the legacy "netfilter2" driver name to the isolated "ofg_wfp" service so this
+    // shim never touches a third-party netfilter2 driver that may be installed on the machine.
     if (!requested || !requested[0] || std::strcmp(requested, "netfilter2") == 0) {
         return "ofg_wfp";
     }
@@ -61,12 +65,19 @@ ofg_rule_t convert_rule(const NF_RULE& r) {
     return out;
 }
 
+NF_EventHandler snapshot_handler() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_handler;
+}
+
 void OFG_CC shim_on_thread_start(void*) {
-    if (g_handler.threadStart) g_handler.threadStart();
+    NF_EventHandler cb = snapshot_handler();
+    if (cb.threadStart) cb.threadStart();
 }
 
 void OFG_CC shim_on_thread_end(void*) {
-    if (g_handler.threadEnd) g_handler.threadEnd();
+    NF_EventHandler cb = snapshot_handler();
+    if (cb.threadEnd) cb.threadEnd();
 }
 
 void OFG_CC shim_on_tcp_connect_request(void*, const ofg_conn_info_t* info) {
@@ -118,7 +129,9 @@ void OFG_CC shim_on_tcp_connect_request(void*, const ofg_conn_info_t* info) {
 }
 
 void OFG_CC shim_on_tcp_connected(void*, const ofg_conn_info_t* info) {
-    if (!info || !g_handler.tcpConnected) return;
+    if (!info) return;
+    NF_EventHandler cb = snapshot_handler();
+    if (!cb.tcpConnected) return;
     NF_TCP_CONN_INFO nf_info{};
     nf_info.filteringFlag = info->action_flags;
     nf_info.processId = info->process_id;
@@ -126,11 +139,13 @@ void OFG_CC shim_on_tcp_connected(void*, const ofg_conn_info_t* info) {
     nf_info.ip_family = info->ip_family;
     std::memcpy(nf_info.localAddress, info->local_addr, NF_MAX_ADDRESS_LENGTH);
     std::memcpy(nf_info.remoteAddress, info->remote_addr, NF_MAX_ADDRESS_LENGTH);
-    g_handler.tcpConnected(info->endpoint_id, &nf_info);
+    cb.tcpConnected(info->endpoint_id, &nf_info);
 }
 
 void OFG_CC shim_on_tcp_closed(void*, const ofg_conn_info_t* info) {
-    if (!info || !g_handler.tcpClosed) return;
+    if (!info) return;
+    NF_EventHandler cb = snapshot_handler();
+    if (!cb.tcpClosed) return;
     NF_TCP_CONN_INFO nf_info{};
     nf_info.filteringFlag = info->action_flags;
     nf_info.processId = info->process_id;
@@ -138,37 +153,43 @@ void OFG_CC shim_on_tcp_closed(void*, const ofg_conn_info_t* info) {
     nf_info.ip_family = info->ip_family;
     std::memcpy(nf_info.localAddress, info->local_addr, NF_MAX_ADDRESS_LENGTH);
     std::memcpy(nf_info.remoteAddress, info->remote_addr, NF_MAX_ADDRESS_LENGTH);
-    g_handler.tcpClosed(info->endpoint_id, &nf_info);
+    cb.tcpClosed(info->endpoint_id, &nf_info);
 }
 
 void OFG_CC shim_on_udp_created(void*, const ofg_conn_info_t* info) {
-    if (!info || !g_handler.udpCreated) return;
+    if (!info) return;
+    NF_EventHandler cb = snapshot_handler();
+    if (!cb.udpCreated) return;
     NF_UDP_CONN_INFO nf_info{};
     nf_info.processId = info->process_id;
     nf_info.ip_family = info->ip_family;
     std::memcpy(nf_info.localAddress, info->local_addr, NF_MAX_ADDRESS_LENGTH);
-    g_handler.udpCreated(info->endpoint_id, &nf_info);
+    cb.udpCreated(info->endpoint_id, &nf_info);
 }
 
 void OFG_CC shim_on_udp_closed(void*, const ofg_conn_info_t* info) {
-    if (!info || !g_handler.udpClosed) return;
+    if (!info) return;
+    NF_EventHandler cb = snapshot_handler();
+    if (!cb.udpClosed) return;
     NF_UDP_CONN_INFO nf_info{};
     nf_info.processId = info->process_id;
     nf_info.ip_family = info->ip_family;
     std::memcpy(nf_info.localAddress, info->local_addr, NF_MAX_ADDRESS_LENGTH);
-    g_handler.udpClosed(info->endpoint_id, &nf_info);
+    cb.udpClosed(info->endpoint_id, &nf_info);
 }
 
 void OFG_CC shim_on_udp_send(void*, uint64_t endpoint_id, const uint8_t* remote_addr, size_t, const uint8_t* data, size_t len) {
-    if (!g_handler.udpSend) return;
+    NF_EventHandler cb = snapshot_handler();
+    if (!cb.udpSend) return;
     NF_UDP_OPTIONS opts{};
-    g_handler.udpSend(endpoint_id, remote_addr, reinterpret_cast<const char*>(data), static_cast<int>(len), &opts);
+    cb.udpSend(endpoint_id, remote_addr, reinterpret_cast<const char*>(data), static_cast<int>(len), &opts);
 }
 
 void OFG_CC shim_on_udp_receive(void*, uint64_t endpoint_id, const uint8_t* remote_addr, size_t, const uint8_t* data, size_t len) {
-    if (!g_handler.udpReceive) return;
+    NF_EventHandler cb = snapshot_handler();
+    if (!cb.udpReceive) return;
     NF_UDP_OPTIONS opts{};
-    g_handler.udpReceive(endpoint_id, remote_addr, reinterpret_cast<const char*>(data), static_cast<int>(len), &opts);
+    cb.udpReceive(endpoint_id, remote_addr, reinterpret_cast<const char*>(data), static_cast<int>(len), &opts);
 }
 
 bool env_mock_enabled() {
@@ -187,18 +208,24 @@ extern "C" {
 
 NF_STATUS NFAPI_CC nf_init(const char* driverName, PNF_EventHandler pHandler) {
     if (!pHandler) return NF_STATUS_FAIL;
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (g_handle) {
-        ofg_session_close(g_handle);
+    // Close any previous session BEFORE taking g_mu: closing joins the event thread, and that
+    // thread takes g_mu inside shim_on_tcp_connect_request.
+    ofg_handle_t old = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        old = g_handle;
         g_handle = nullptr;
     }
+    if (old) ofg_session_close(old);
+
+    std::lock_guard<std::mutex> lk(g_mu);
     g_handler = *pHandler;
 
     ofg_session_opts_t opts{};
     opts.abi_version = OFG_ABI_VERSION;
     opts.flags = OFG_SESSION_FLAG_SYNC_VERDICT | OFG_SESSION_FLAG_UDP_DATAGRAM;
     if (env_mock_enabled()) opts.flags |= OFG_SESSION_FLAG_MOCK;
-    opts.heartbeat_timeout_ms = 90;
+    opts.heartbeat_timeout_ms = 1000;
     opts.verdict_timeout_ms = 50;
     opts.worker_threads = g_worker_threads;
     opts.service_name = route_service_name(driverName);
@@ -219,11 +246,16 @@ NF_STATUS NFAPI_CC nf_init(const char* driverName, PNF_EventHandler pHandler) {
 }
 
 void NFAPI_CC nf_free(void) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (g_handle) {
-        ofg_session_close(g_handle);
+    // Release g_mu before closing so the event thread (which takes g_mu) can finish and be joined.
+    ofg_handle_t old = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        old = g_handle;
         g_handle = nullptr;
     }
+    if (old) ofg_session_close(old);
+
+    std::lock_guard<std::mutex> lk(g_mu);
     std::memset(&g_handler, 0, sizeof(g_handler));
 }
 
@@ -410,17 +442,28 @@ void NFAPI_CC nf_setIPEventHandler(PNF_IPEventHandler pHandler) {
 NF_STATUS NFAPI_CC nf_ipPostSend(const char*, int, PNF_IP_PACKET_OPTIONS) { return NF_STATUS_SUCCESS; }
 NF_STATUS NFAPI_CC nf_ipPostReceive(const char*, int, PNF_IP_PACKET_OPTIONS) { return NF_STATUS_SUCCESS; }
 
-// Test-only dispatch bridges so Tier-A tests can exercise nfapi.dll via LoadLibraryW
-void NFAPI_CC ofg_nfapi_test_dispatch_tcp_connect(const ofg_conn_info_t* info) {
+#if defined(OFG_NFAPI_TESTING)
+} // extern "C"
+
+// Test-only dispatch bridges. They exist only in the statically linked test build of this file
+// (OFG_NFAPI_TESTING) and are never exported from nfapi.dll.
+namespace ofg_nfapi_testing {
+
+void dispatch_tcp_connect(const ofg_conn_info_t* info) {
     shim_on_tcp_connect_request(nullptr, info);
 }
 
-void NFAPI_CC ofg_nfapi_test_dispatch_udp(uint32_t ev_type, const ofg_conn_info_t* info,
-                                          const uint8_t* remote_addr, const uint8_t* data, size_t len) {
+void dispatch_udp(uint32_t ev_type, const ofg_conn_info_t* info,
+                  const uint8_t* remote_addr, const uint8_t* data, size_t len) {
     if (ev_type == 4) shim_on_udp_created(nullptr, info);
     else if (ev_type == 5) shim_on_udp_closed(nullptr, info);
     else if (ev_type == 6 && info) shim_on_udp_send(nullptr, info->endpoint_id, remote_addr, 28, data, len);
     else if (ev_type == 7 && info) shim_on_udp_receive(nullptr, info->endpoint_id, remote_addr, 28, data, len);
 }
+
+} // namespace ofg_nfapi_testing
+
+extern "C" {
+#endif
 
 } // extern "C"

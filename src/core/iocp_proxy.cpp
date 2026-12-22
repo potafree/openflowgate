@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/iocp_proxy.h"
 #include "core/proc_cache.h"
 
@@ -24,6 +25,9 @@
 #include <unordered_set>
 #include <vector>
 
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #ifndef SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT
 #define SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT _WSAIOW(IOC_VENDOR, 221)
 #endif
@@ -92,8 +96,8 @@ bool query_wfp_redirect_context(SOCKET s, RedirectMetadata& out) {
     std::memcpy(out.orig_ip, ctx.orig_dst_ip, sizeof(out.orig_ip));
     out.pid = ctx.pid;
 
-    // P0-WFP-03: Prefer full DOS path from (PID, CreateTime)-verified ProcPathCache
-    // (0-syscall lookup_exact first, then query_live_pid); fall back to kernel basename.
+    // Prefer the full DOS path from the (PID, CreateTime)-verified ProcPathCache
+    // (zero-syscall lookup_exact first, then query_live_pid); fall back to the kernel basename.
     uint16_t wpath[ProcPathCache::kMaxPathChars]{};
     bool got_path = false;
     if (ctx.proc_create_time != 0) {
@@ -101,8 +105,9 @@ bool query_wfp_redirect_context(SOCKET s, RedirectMetadata& out) {
             ctx.pid, ctx.proc_create_time, wpath, static_cast<uint32_t>(ProcPathCache::kMaxPathChars));
     }
     if (!got_path) {
+        // Pass the kernel-recorded creation time so a reused PID is never attributed to a new process.
         got_path = global_proc_cache().query_live_pid(
-            ctx.pid, wpath, static_cast<uint32_t>(ProcPathCache::kMaxPathChars));
+            ctx.pid, wpath, static_cast<uint32_t>(ProcPathCache::kMaxPathChars), ctx.proc_create_time);
     }
     if (got_path && wpath[0] != 0) {
         out.process_path_utf8 = utf16_to_utf8(wpath, ProcPathCache::kMaxPathChars);
@@ -192,6 +197,7 @@ struct AcceptSlot {
     SOCKET accept_sock = INVALID_SOCKET;
     alignas(8) uint8_t addr_buf[kAcceptAddrBytes * 2]{};
     std::atomic<bool> in_flight{false};
+    std::atomic<bool> needs_rearm{false}; // set when a post failed transiently; retried by workers
 };
 
 struct UdpSlot {
@@ -201,6 +207,7 @@ struct UdpSlot {
     DWORD flags = 0;
     alignas(8) uint8_t buf[kUdpBufBytes]{};
     std::atomic<bool> in_flight{false};
+    std::atomic<bool> needs_rearm{false}; // set when a post failed transiently; retried by workers
 };
 
 // Compact per-session struct (~400 bytes, ZERO permanently pinned I/O buffers!)
@@ -310,7 +317,7 @@ struct IocpProxyEngine::Impl {
 
     void close_session_sockets(TcpSession* s) {
         if (s->closing.exchange(true, std::memory_order_acq_rel)) return;
-        // P0-IOCP-02: NEVER closesocket() here while another worker thread may still
+        // NEVER closesocket() here while another worker thread may still
         // hold the raw SOCKET value! Only shutdown() + CancelIoEx(); actual closesocket()
         // runs strictly inside release_op_ref() once pending_ops reaches 0.
         if (s->client_sock != INVALID_SOCKET) {
@@ -352,6 +359,7 @@ struct IocpProxyEngine::Impl {
         SOCKET as = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED);
         if (as == INVALID_SOCKET) {
             slot->in_flight.store(false, std::memory_order_release);
+            slot->needs_rearm.store(true, std::memory_order_release);
             return false;
         }
         slot->accept_sock = as;
@@ -371,6 +379,7 @@ struct IocpProxyEngine::Impl {
                 closesocket(as);
                 slot->accept_sock = INVALID_SOCKET;
                 slot->in_flight.store(false, std::memory_order_release);
+                slot->needs_rearm.store(true, std::memory_order_release);
                 return false;
             }
         }
@@ -378,7 +387,7 @@ struct IocpProxyEngine::Impl {
     }
 
     // Post async overlapped WSASend for a backpressured slab. Caller owns 1 pending_ops ref.
-    // P0-IOCP-01: returns explicit SlabSendResult so caller NEVER touches `s` or `op`
+    // returns explicit SlabSendResult so caller NEVER touches `s` or `op`
     // after PendingInIocp or SessionClosedAndReleased (prevents Heap UAF!).
     SlabSendResult post_slab_send(TcpSession* s, bool c2u, uint8_t* slab, uint32_t offset, uint32_t total) {
         IoOp& op = c2u ? s->c2u_op : s->u2c_op;
@@ -629,7 +638,7 @@ struct IocpProxyEngine::Impl {
                 got = query_wfp_redirect_context(accepted, meta);
             }
             if (!got) {
-                // P0-SEC-01: reject non-WFP direct local connects when OFG header mode is required!
+                // reject non-WFP direct local connects when OFG header mode is required!
                 closesocket(upstream);
                 closesocket(accepted);
                 return;
@@ -790,9 +799,28 @@ struct IocpProxyEngine::Impl {
                              &slot->op.ov, nullptr);
         if (rc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
             slot->in_flight.store(false, std::memory_order_release);
+            slot->needs_rearm.store(true, std::memory_order_release);
             return false;
         }
         return true;
+    }
+
+    // Retry slots whose post failed transiently so the relay never silently loses capacity.
+    void rearm_failed_slots() {
+        if (stopping.load(std::memory_order_acquire)) return;
+        for (auto& a : accept_slots) {
+            if (a->needs_rearm.exchange(false, std::memory_order_acq_rel)) post_accept(a.get());
+        }
+        for (auto& u : udp_client_slots) {
+            if (u->needs_rearm.exchange(false, std::memory_order_acq_rel)) {
+                post_udp_recv(udp_client_sock, u.get(), OpKind::UdpRecvClient);
+            }
+        }
+        for (auto& u : udp_upstream_slots) {
+            if (u->needs_rearm.exchange(false, std::memory_order_acq_rel)) {
+                post_udp_recv(udp_upstream_sock, u.get(), OpKind::UdpRecvUpstream);
+            }
+        }
     }
 
     void handle_udp_op(UdpSlot* slot, DWORD bytes, bool ok) {
@@ -834,7 +862,7 @@ struct IocpProxyEngine::Impl {
     }
 
     void worker_loop() {
-        // One 64 KiB scratch buffer per worker thread — shared across ALL connections!
+        // One 64 KiB scratch buffer per worker thread, shared across ALL connections!
         std::unique_ptr<uint8_t[]> scratch(new uint8_t[kSlabBytes]);
         std::array<OVERLAPPED_ENTRY, 64> entries{};
         while (true) {
@@ -844,6 +872,7 @@ struct IocpProxyEngine::Impl {
             if (!ok) {
                 DWORD err = GetLastError();
                 if (err == WAIT_TIMEOUT) {
+                    rearm_failed_slots();
                     if (stopping.load(std::memory_order_acquire) &&
                         active_tcp.load(std::memory_order_acquire) == 0) {
                         bool any_flight = false;
@@ -960,7 +989,7 @@ bool IocpProxyEngine::start(const IocpProxyConfig& cfg, std::string* err_out) {
         return false;
     }
     int one = 1;
-    setsockopt(impl_->listen_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+    setsockopt(impl_->listen_sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
 
     sockaddr_in bind_addr{};
     if (!parse_ipv4_endpoint(cfg.listen_host, cfg.tcp_listen_port, bind_addr) ||
@@ -1007,7 +1036,7 @@ bool IocpProxyEngine::start(const IocpProxyConfig& cfg, std::string* err_out) {
         sockaddr_in ubind{};
         sockaddr_in uany{};
         uany.sin_family = AF_INET;
-        uany.sin_addr.s_addr = htonl(INADDR_ANY);
+        uany.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // upstream leg is loopback-only
         uany.sin_port = 0;
         if (impl_->udp_client_sock == INVALID_SOCKET || impl_->udp_upstream_sock == INVALID_SOCKET ||
             !parse_ipv4_endpoint(cfg.listen_host, cfg.udp_listen_port, ubind) ||
@@ -1018,6 +1047,13 @@ bool IocpProxyEngine::start(const IocpProxyConfig& cfg, std::string* err_out) {
             if (err_out) *err_out = "UDP IOCP setup failed";
             stop();
             return false;
+        }
+        // Disable WSAECONNRESET reporting on UDP so ICMP port-unreachable cannot kill the receive slots.
+        {
+            BOOL no_reset = FALSE;
+            DWORD ret = 0;
+            WSAIoctl(impl_->udp_client_sock, SIO_UDP_CONNRESET, &no_reset, sizeof(no_reset), nullptr, 0, &ret, nullptr, nullptr);
+            WSAIoctl(impl_->udp_upstream_sock, SIO_UDP_CONNRESET, &no_reset, sizeof(no_reset), nullptr, 0, &ret, nullptr, nullptr);
         }
         sockaddr_in uactual{};
         int ulen = sizeof(uactual);
