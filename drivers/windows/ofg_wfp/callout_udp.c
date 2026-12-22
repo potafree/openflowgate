@@ -1,59 +1,21 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * OpenFlowGate M2 UDP Datagram Callouts:
- *  - ALE_RESOURCE_ASSIGNMENT_V4/V6 (UDP socket created)
+ * OpenFlowGate UDP observation callouts:
+ *  - ALE_RESOURCE_ASSIGNMENT_V4/V6 (UDP socket bound: track SID-matched endpoints)
  *  - ALE_RESOURCE_RELEASE_V4/V6    (UDP socket closed)
- *  - DATAGRAM_DATA_V4/V6           (self-injection anti-loopback & outbound datagram capture)
- *  - FwpsInjectTransportSendAsync0 / FwpsInjectTransportReceiveAsync0 (NX-pool zero-leak)
+ *  - DATAGRAM_DATA_V4/V6           (outbound UDP of tracked endpoints: metadata / BLOCK rule)
+ * This driver does not inject packets.
  */
 
 #include "ofg_wfp.h"
 
 #ifdef _KERNEL_MODE
 
-typedef struct _OFG_UDP_INJECT_CTX {
-    PVOID payload_buf;
-    PMDL  mdl;
-} OFG_UDP_INJECT_CTX;
-
-static VOID NTAPI OfgUdpInjectComplete(
-    _In_ void* context,
-    _Inout_ NET_BUFFER_LIST* netBufferList,
-    _In_ BOOLEAN dispatchLevel) {
-    UNREFERENCED_PARAMETER(dispatchLevel);
-    OFG_UDP_INJECT_CTX* ctx = (OFG_UDP_INJECT_CTX*)context;
-    if (netBufferList != NULL) {
-        FwpsFreeNetBufferList0(netBufferList);
+/* Inspection callouts never decide: they only hand control back to WFP. */
+static __inline VOID OfgInspectionContinue(_Inout_ FWPS_CLASSIFY_OUT0* classifyOut) {
+    if (classifyOut->rights & FWPS_RIGHT_ACTION_WRITE) {
+        classifyOut->actionType = FWP_ACTION_CONTINUE;
     }
-    if (ctx != NULL) {
-        if (ctx->mdl != NULL) IoFreeMdl(ctx->mdl);
-        if (ctx->payload_buf != NULL) OfgFreeNx(ctx->payload_buf);
-        OfgFreeNx(ctx);
-    }
-}
-
-NTSTATUS OfgUdpSubsystemInit(VOID) {
-    NTSTATUS status = FwpsInjectionHandleCreate0(AF_UNSPEC, FWPS_INJECTION_TYPE_TRANSPORT, &g_Ofg.udp_inject_handle);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    NET_BUFFER_LIST_POOL_PARAMETERS params = { 0 };
-    params.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
-    params.Header.Revision = NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
-    params.Header.Size = sizeof(params);
-    params.ProtocolId = NDIS_PROTOCOL_ID_DEFAULT;
-    params.fAllocateNetBuffer = TRUE;
-    params.ContextSize = 0;
-    params.PoolTag = OFG_POOL_TAG;
-    params.DataSize = 0;
-
-    g_Ofg.nbl_pool = NdisAllocateNetBufferListPool(NULL, &params);
-    if (g_Ofg.nbl_pool == NULL) {
-        FwpsInjectionHandleDestroy0(g_Ofg.udp_inject_handle);
-        g_Ofg.udp_inject_handle = NULL;
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    return STATUS_SUCCESS;
 }
 
 VOID OfgUdpClearEndpoints(VOID) {
@@ -73,15 +35,6 @@ VOID OfgUdpClearEndpoints(VOID) {
 
 VOID OfgUdpSubsystemCleanup(VOID) {
     OfgUdpClearEndpoints();
-
-    if (g_Ofg.nbl_pool != NULL) {
-        NdisFreeNetBufferListPool(g_Ofg.nbl_pool);
-        g_Ofg.nbl_pool = NULL;
-    }
-    if (g_Ofg.udp_inject_handle != NULL) {
-        FwpsInjectionHandleDestroy0(g_Ofg.udp_inject_handle);
-        g_Ofg.udp_inject_handle = NULL;
-    }
 }
 
 VOID NTAPI OfgClassifyUdpResourceAssign(
@@ -97,7 +50,7 @@ VOID NTAPI OfgClassifyUdpResourceAssign(
     UNREFERENCED_PARAMETER(filter);
     UNREFERENCED_PARAMETER(flowContext);
 
-    classifyOut->actionType = FWP_ACTION_PERMIT;
+    OfgInspectionContinue(classifyOut);
     if (InterlockedCompareExchange(&g_Ofg.session_state, 0, 0) != OFG_STATE_ACTIVE) return;
 
     BOOLEAN is_v4 = (inFixedValues->layerId == FWPS_LAYER_ALE_RESOURCE_ASSIGNMENT_V4);
@@ -115,7 +68,7 @@ VOID NTAPI OfgClassifyUdpResourceAssign(
     if (FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID)) {
         pid = (uint32_t)inMetaValues->processId;
     }
-    if (OfgIsExemptPid(pid)) return;
+    if (pid == 0 || pid == 4 || OfgIsExemptPid(pid)) return;
     if (OfgEvaluateKernelRules(pid, IPPROTO_UDP) == OFG_KRULE_PERMIT) return;
     if (!FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_TRANSPORT_ENDPOINT_HANDLE)) return;
 
@@ -174,7 +127,7 @@ VOID NTAPI OfgClassifyUdpResourceRelease(
     UNREFERENCED_PARAMETER(filter);
     UNREFERENCED_PARAMETER(flowContext);
 
-    classifyOut->actionType = FWP_ACTION_PERMIT;
+    OfgInspectionContinue(classifyOut);
     if (!FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_TRANSPORT_ENDPOINT_HANDLE)) return;
 
     UINT64 th = inMetaValues->transportEndpointHandle;
@@ -219,40 +172,30 @@ VOID NTAPI OfgClassifyDatagramData(
     UNREFERENCED_PARAMETER(filter);
     UNREFERENCED_PARAMETER(flowContext);
 
+    /* Terminating callout, but it only ever BLOCKs outbound UDP of endpoints
+     * that were tracked at ALE_RESOURCE_ASSIGNMENT (and therefore already
+     * passed the SID check). Everything else, including SYSTEM, is PERMIT. */
     if (!(classifyOut->rights & FWPS_RIGHT_ACTION_WRITE)) return;
     classifyOut->actionType = FWP_ACTION_PERMIT;
 
     if (InterlockedCompareExchange(&g_Ofg.session_state, 0, 0) != OFG_STATE_ACTIVE) return;
-    if ((g_Ofg.session_cfg.mode_flags & (1U << 2)) == 0) return; /* ENABLE_UDP_DATAGRAM not set */
-    if (layerData == NULL || g_Ofg.udp_inject_handle == NULL) return;
-
-    /* Prevent re-intercepting packets injected by our own transport handle */
-    NET_BUFFER_LIST* nbl = (NET_BUFFER_LIST*)layerData;
-    FWPS_PACKET_INJECTION_STATE inj_state = FwpsQueryPacketInjectionState0(g_Ofg.udp_inject_handle, nbl, NULL);
-    if (inj_state == FWPS_PACKET_INJECTED_BY_SELF || inj_state == FWPS_PACKET_PREVIOUSLY_INJECTED_BY_SELF) {
-        return;
-    }
+    if ((g_Ofg.session_cfg.mode_flags & OFG_MODE_FLAG_UDP_DATAGRAM) == 0) return;
+    if (layerData == NULL) return;
 
     uint32_t pid = 0;
     if (FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID)) {
         pid = (uint32_t)inMetaValues->processId;
     }
-    if (OfgIsExemptPid(pid)) return;
+    if (pid == 0 || pid == 4) return;
 
-    /* Emit outbound datagram metadata when kernel rule matches a tracked UDP endpoint */
+    /* The filter already restricts to outbound UDP; keep a cheap defensive check. */
     BOOLEAN is_v4 = (inFixedValues->layerId == FWPS_LAYER_DATAGRAM_DATA_V4);
     FWP_DIRECTION dir = (FWP_DIRECTION)(is_v4
         ? inFixedValues->incomingValue[FWPS_FIELD_DATAGRAM_DATA_V4_DIRECTION].value.uint32
         : inFixedValues->incomingValue[FWPS_FIELD_DATAGRAM_DATA_V6_DIRECTION].value.uint32);
     if (dir != FWP_DIRECTION_OUTBOUND) return;
 
-    uint32_t kact = OfgEvaluateKernelRules(pid, IPPROTO_UDP);
-    if (kact == OFG_KRULE_PERMIT) return;
-    if (kact == OFG_KRULE_BLOCK) {
-        classifyOut->actionType = FWP_ACTION_BLOCK;
-        return;
-    }
-
+    /* 1. Only endpoints tracked in udp_list (SID-matched at assignment) are candidates. */
     if (!FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_TRANSPORT_ENDPOINT_HANDLE)) return;
     UINT64 th = inMetaValues->transportEndpointHandle;
     uint64_t ep_id = 0;
@@ -266,8 +209,18 @@ VOID NTAPI OfgClassifyDatagramData(
         }
     }
     KeReleaseInStackQueuedSpinLock(&lqh);
-    if (ep_id == 0) return; /* Not a SID-matched tracked endpoint */
+    if (ep_id == 0) return;
 
+    /* 2. Only then evaluate exemptions and rules. */
+    if (OfgIsExemptPid(pid)) return;
+    uint32_t kact = OfgEvaluateKernelRules(pid, IPPROTO_UDP);
+    if (kact == OFG_KRULE_PERMIT) return;
+    if (kact == OFG_KRULE_BLOCK) {
+        classifyOut->actionType = FWP_ACTION_BLOCK;
+        return;
+    }
+
+    NET_BUFFER_LIST* nbl = (NET_BUFFER_LIST*)layerData;
     NET_BUFFER* nb = NET_BUFFER_LIST_FIRST_NB(nbl);
     uint32_t dlen = (nb != NULL) ? (uint32_t)NET_BUFFER_DATA_LENGTH(nb) : 0;
 
@@ -296,69 +249,6 @@ VOID NTAPI OfgClassifyDatagramData(
             inFixedValues->incomingValue[FWPS_FIELD_DATAGRAM_DATA_V6_IP_REMOTE_ADDRESS].value.byteArray16->byteArray16, 16);
     }
     OfgEnqueueEvent(&ev);
-}
-
-NTSTATUS OfgUdpInjectPacket(_In_ const OFG_UDP_INJECT_IOCTL* req, _In_ BOOLEAN is_inbound) {
-    if (req == NULL || g_Ofg.udp_inject_handle == NULL || g_Ofg.nbl_pool == NULL) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-    if (req->payload_len == 0 || req->payload_len > 65000U) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    OFG_UDP_INJECT_CTX* ctx = (OFG_UDP_INJECT_CTX*)OfgAllocNx(sizeof(OFG_UDP_INJECT_CTX), OFG_BUCKET_PEND);
-    if (ctx == NULL) return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(ctx, sizeof(*ctx));
-
-    ctx->payload_buf = OfgAllocNx(req->payload_len, OFG_BUCKET_PEND);
-    if (ctx->payload_buf == NULL) {
-        OfgFreeNx(ctx);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    RtlCopyMemory(ctx->payload_buf, req->payload, req->payload_len);
-
-    ctx->mdl = IoAllocateMdl(ctx->payload_buf, req->payload_len, FALSE, FALSE, NULL);
-    if (ctx->mdl == NULL) {
-        OfgFreeNx(ctx->payload_buf);
-        OfgFreeNx(ctx);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    MmBuildMdlForNonPagedPool(ctx->mdl);
-
-    NET_BUFFER_LIST* nbl = NULL;
-    NTSTATUS status = FwpsAllocateNetBufferAndNetBufferList0(
-        g_Ofg.nbl_pool, 0, 0, ctx->mdl, 0, req->payload_len, &nbl);
-    if (!NT_SUCCESS(status) || nbl == NULL) {
-        IoFreeMdl(ctx->mdl);
-        OfgFreeNx(ctx->payload_buf);
-        OfgFreeNx(ctx);
-        return status;
-    }
-
-    ADDRESS_FAMILY af = (req->ip_family == AF_INET6) ? AF_INET6 : AF_INET;
-    if (is_inbound) {
-        status = FwpsInjectTransportReceiveAsync0(
-            g_Ofg.udp_inject_handle, NULL, NULL, 0, af,
-            UNSPECIFIED_COMPARTMENT_ID, req->interface_index, req->sub_interface_index,
-            nbl, OfgUdpInjectComplete, ctx);
-    } else {
-        FWPS_TRANSPORT_SEND_PARAMS1 send_params = { 0 };
-        if (af == AF_INET) {
-            const SOCKADDR_IN* sin = (const SOCKADDR_IN*)req->remote_addr;
-            send_params.remoteAddress = (UCHAR*)&sin->sin_addr;
-        } else {
-            const SOCKADDR_IN6* sin6 = (const SOCKADDR_IN6*)req->remote_addr;
-            send_params.remoteAddress = (UCHAR*)&sin6->sin6_addr;
-        }
-        status = FwpsInjectTransportSendAsync1(
-            g_Ofg.udp_inject_handle, NULL, req->endpoint_handle, 0,
-            &send_params, af, UNSPECIFIED_COMPARTMENT_ID, nbl, OfgUdpInjectComplete, ctx);
-    }
-
-    if (!NT_SUCCESS(status)) {
-        OfgUdpInjectComplete(ctx, nbl, FALSE);
-    }
-    return status;
 }
 
 #endif /* _KERNEL_MODE */

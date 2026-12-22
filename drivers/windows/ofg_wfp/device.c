@@ -1,5 +1,6 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * Control WDFDEVICE, SDDL access control, Inverted Call queues & <2ms EvtFileCleanup Fail-Open.
+ * Control WDFDEVICE, SDDL access control, inverted-call queues and EvtFileCleanup Fail-Open.
  */
 
 #include "ofg_wfp.h"
@@ -12,6 +13,14 @@ DECLARE_CONST_UNICODE_STRING(g_OfgDeviceSddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
 VOID OfgTriggerFailOpen(_In_ BOOLEAN purge_pending_irps) {
     InterlockedExchange(&g_Ofg.session_state, OFG_STATE_FAIL_OPEN);
+    {
+        /* Never let a later session run with the previous session's ruleset. */
+        KLOCK_QUEUE_HANDLE rlqh;
+        KeAcquireInStackQueuedSpinLock(&g_Ofg.rule_lock, &rlqh);
+        g_Ofg.ruleset_active = 0;
+        g_Ofg.ruleset_count = 0;
+        KeReleaseInStackQueuedSpinLock(&rlqh);
+    }
     if (purge_pending_irps && g_Ofg.event_pend_queue != NULL) {
         WdfIoQueuePurge(g_Ofg.event_pend_queue, WDF_NO_EVENT_CALLBACK, WDF_NO_CONTEXT);
     }
@@ -41,7 +50,7 @@ static VOID OfgEvtFileCreate(
 
 static VOID OfgEvtFileCleanup(_In_ WDFFILEOBJECT FileObject) {
     UNREFERENCED_PARAMETER(FileObject);
-    /* <2ms instant Fail-Open when userland daemon exits or crashes (taskkill /F) */
+    /* Immediate Fail-Open when the userland daemon exits or crashes. */
     OfgTriggerFailOpen(TRUE);
 }
 
@@ -89,6 +98,29 @@ static VOID OfgEvtIoDeviceControl(
                 break;
             }
 
+            /* Fail closed on the user SID: reject (never clamp) malformed SIDs, and
+             * refuse an unrestricted session unless the caller explicitly asks for it. */
+            {
+                uint32_t sid_len = in_cfg->target_user_sid_len;
+                if (sid_len > OFG_MAX_USER_SID_BYTES) {
+                    status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                if (sid_len == 0) {
+                    if ((in_cfg->mode_flags & OFG_MODE_FLAG_ALLOW_ALL_USERS) == 0) {
+                        status = STATUS_ACCESS_DENIED;
+                        break;
+                    }
+                } else {
+                    const uint8_t* sid = in_cfg->target_user_sid;
+                    if (sid_len < 8U || sid[0] != 1U || sid[1] > 15U ||
+                        (8U + 4U * (uint32_t)sid[1]) != sid_len) {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                }
+            }
+
             KLOCK_QUEUE_HANDLE lqh;
             KeAcquireInStackQueuedSpinLock(&g_Ofg.config_lock, &lqh);
             RtlCopyMemory(&g_Ofg.session_cfg, in_cfg, sizeof(OFG_SESSION_CONFIG));
@@ -103,11 +135,13 @@ static VOID OfgEvtIoDeviceControl(
             if (g_Ofg.session_cfg.exempt_pid_count > 16) {
                 g_Ofg.session_cfg.exempt_pid_count = 16;
             }
-            if (g_Ofg.session_cfg.target_user_sid_len > OFG_MAX_USER_SID_BYTES) {
-                g_Ofg.session_cfg.target_user_sid_len = OFG_MAX_USER_SID_BYTES;
-            }
             KeReleaseInStackQueuedSpinLock(&lqh);
 
+            /* A watchdog Fail-Open purges (and thereby stops) the event queue.
+             * Restart it so a new session recovers without reopening the handle. */
+            if (g_Ofg.event_pend_queue != NULL) {
+                WdfIoQueueStart(g_Ofg.event_pend_queue);
+            }
             OfgWatchdogTouch();
             InterlockedExchange(&g_Ofg.session_state, OFG_STATE_ACTIVE);
             status = STATUS_SUCCESS;
@@ -199,11 +233,12 @@ static VOID OfgEvtIoDeviceControl(
 
         case IOCTL_OFG_GET_STATS: {
             OFG_KERNEL_STATS* out_st = NULL;
-            if (OutputBufferLength < sizeof(OFG_KERNEL_STATS)) {
+            size_t out_cap = 0;
+            if (OutputBufferLength < OFG_KERNEL_STATS_V1_SIZE) {
                 status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
-            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(OFG_KERNEL_STATS), (PVOID*)&out_st, NULL);
+            status = WdfRequestRetrieveOutputBuffer(Request, OFG_KERNEL_STATS_V1_SIZE, (PVOID*)&out_st, &out_cap);
             if (NT_SUCCESS(status)) {
                 out_st->session_state = (uint32_t)InterlockedCompareExchange(&g_Ofg.session_state, 0, 0);
                 out_st->active_flows = (uint32_t)InterlockedCompareExchange(&g_Ofg.active_flows, 0, 0);
@@ -213,7 +248,13 @@ static VOID OfgEvtIoDeviceControl(
                 out_st->pool_flow_bytes = (uint64_t)InterlockedCompareExchange64(&g_Ofg.pool_flow_bytes, 0, 0);
                 out_st->pool_pend_bytes = (uint64_t)InterlockedCompareExchange64(&g_Ofg.pool_pend_bytes, 0, 0);
                 out_st->total_pool_bytes = (uint64_t)InterlockedCompareExchange64(&g_Ofg.total_pool_bytes, 0, 0);
-                info_bytes = sizeof(OFG_KERNEL_STATS);
+                info_bytes = OFG_KERNEL_STATS_V1_SIZE;
+                if (out_cap >= sizeof(OFG_KERNEL_STATS)) {
+                    out_st->wfp_registered = (uint32_t)InterlockedCompareExchange(&g_Ofg.wfp_registered, 0, 0);
+                    out_st->callout_unregister_failures =
+                        (uint32_t)InterlockedCompareExchange(&g_Ofg.callout_unregister_failures, 0, 0);
+                    info_bytes = sizeof(OFG_KERNEL_STATS);
+                }
             }
             break;
         }
@@ -263,25 +304,6 @@ static VOID OfgEvtIoDeviceControl(
             break;
         }
 
-        case IOCTL_OFG_UDP_INJECT_SEND:
-        case IOCTL_OFG_UDP_INJECT_RECV: {
-            OFG_UDP_INJECT_IOCTL* in_u = NULL;
-            size_t actual_len = 0;
-            if (InputBufferLength < sizeof(OFG_UDP_INJECT_IOCTL)) {
-                status = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
-            status = WdfRequestRetrieveInputBuffer(Request, sizeof(OFG_UDP_INJECT_IOCTL), (PVOID*)&in_u, &actual_len);
-            if (!NT_SUCCESS(status)) break;
-            if (FIELD_OFFSET(OFG_UDP_INJECT_IOCTL, payload) + in_u->payload_len > actual_len) {
-                status = STATUS_INVALID_PARAMETER;
-                break;
-            }
-            OfgWatchdogTouch();
-            status = OfgUdpInjectPacket(in_u, (IoControlCode == IOCTL_OFG_UDP_INJECT_RECV) ? TRUE : FALSE);
-            break;
-        }
-
         default:
             status = STATUS_INVALID_DEVICE_REQUEST;
             break;
@@ -319,6 +341,7 @@ NTSTATUS OfgCreateControlDevice(_In_ WDFDRIVER driver) {
 
     status = WdfDeviceCreateSymbolicLink(device, &g_OfgDosDeviceName);
     if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(device);
         return status;
     }
 
@@ -327,6 +350,8 @@ NTSTATUS OfgCreateControlDevice(_In_ WDFDRIVER driver) {
     q_cfg.EvtIoDeviceControl = OfgEvtIoDeviceControl;
     status = WdfIoQueueCreate(device, &q_cfg, WDF_NO_OBJECT_ATTRIBUTES, &g_Ofg.control_queue);
     if (!NT_SUCCESS(status)) {
+        g_Ofg.control_queue = NULL;
+        WdfObjectDelete(device);
         return status;
     }
 
@@ -334,6 +359,9 @@ NTSTATUS OfgCreateControlDevice(_In_ WDFDRIVER driver) {
     WDF_IO_QUEUE_CONFIG_INIT(&pend_cfg, WdfIoQueueDispatchManual);
     status = WdfIoQueueCreate(device, &pend_cfg, WDF_NO_OBJECT_ATTRIBUTES, &g_Ofg.event_pend_queue);
     if (!NT_SUCCESS(status)) {
+        g_Ofg.event_pend_queue = NULL;
+        g_Ofg.control_queue = NULL; /* child of device, deleted with it */
+        WdfObjectDelete(device);
         return status;
     }
 

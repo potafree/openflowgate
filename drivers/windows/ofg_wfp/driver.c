@@ -1,5 +1,6 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * OpenFlowGate M1 non-PnP KMDF WFP Callout Driver entry & NX pool allocator.
+ * OpenFlowGate non-PnP KMDF WFP callout driver: entry point and NX pool allocator.
  */
 
 #include "ofg_wfp.h"
@@ -22,17 +23,8 @@ const GUID OFG_CALLOUT_CONNECT_V4_GUID =
 const GUID OFG_CALLOUT_CONNECT_V6_GUID =
     { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x12 } };
 
-const GUID OFG_CALLOUT_FLOW_V4_GUID =
-    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x13 } };
-
-const GUID OFG_CALLOUT_FLOW_V6_GUID =
-    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x14 } };
-
-const GUID OFG_CALLOUT_CLOSURE_V4_GUID =
-    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x15 } };
-
-const GUID OFG_CALLOUT_CLOSURE_V6_GUID =
-    { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x16 } };
+/* GUID suffixes ...b113 to ...b116 belonged to the removed FLOW_ESTABLISHED and
+ * ENDPOINT_CLOSURE callouts and are retired. */
 
 const GUID OFG_CALLOUT_UDP_ASSIGN_V4_GUID =
     { 0xa49d7c12, 0x7e11, 0x4f3b, { 0x9c, 0x4e, 0x12, 0x8a, 0x7f, 0x00, 0xb1, 0x21 } };
@@ -144,6 +136,12 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     InitializeListHead(&g_Ofg.pending_list);
     InitializeListHead(&g_Ofg.event_list);
     InitializeListHead(&g_Ofg.udp_list);
+    /* All list heads must be valid before any failure path can reach
+     * OfgEvtDriverUnload -> OfgProcTreeCleanup. */
+    for (ULONG i = 0; i < OFG_PROC_HASH_BUCKETS; ++i) {
+        InitializeListHead(&g_Ofg.proc_buckets[i]);
+    }
+    KeInitializeMutex(&g_Ofg.bfe_mutex, 0);
     g_Ofg.next_endpoint_id = 100;
     g_Ofg.next_classify_id = 1;
     InterlockedExchange(&g_Ofg.session_state, OFG_STATE_STANDBY);
@@ -176,12 +174,6 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     }
 
     status = OfgProcTreeInit();
-    if (!NT_SUCCESS(status)) {
-        OfgEvtDriverUnload(g_Ofg.driver);
-        return status;
-    }
-
-    status = OfgUdpSubsystemInit();
     if (!NT_SUCCESS(status)) {
         OfgEvtDriverUnload(g_Ofg.driver);
         return status;

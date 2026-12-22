@@ -1,18 +1,20 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
 /*
- * Clean-room internal header for ofg_wfp.sys (C17 non-PnP KMDF WFP Callout Driver).
- * Strict HVCI rules:
- *   - ZERO ExAllocatePool / ExAllocatePoolWithTag (ExAllocatePool2 NX pool only)
- *   - Hard 16 MiB total NonPagedPool NX budget across 3 buckets
- *   - All classifyFn / WDFTIMER paths are DISPATCH_LEVEL safe
+ * Clean-room internal header for ofg_wfp.sys (C17 non-PnP KMDF WFP callout driver).
+ * Rules:
+ *   - No ExAllocatePool / ExAllocatePoolWithTag; ExAllocatePool2 (NX non-paged) only.
+ *   - Driver-owned bookkeeping is capped at 16 MiB across 3 buckets. Redirect
+ *     contexts handed to WFP (ownership transfers to the stack) are outside the cap.
+ *   - All classifyFn / WDFTIMER paths are DISPATCH_LEVEL safe.
+ *   - Minimum OS: Windows 10 2004 (KMDF 1.31, ExAllocatePool2).
  */
 
 #include "openflowgate/ofg_version.h"
 #include "windows/ofg_ioctl.h"
 
 #ifdef _KERNEL_MODE
-#define POOL_NX_OPTIN 0
 #include <ntifs.h>
 #include <wdf.h>
 #include <ntstrsafe.h>
@@ -76,25 +78,6 @@ typedef struct _OFG_QUEUED_EVENT {
     OFG_EVENT_RECORD rec;
 } OFG_QUEUED_EVENT;
 
-typedef struct _OFG_VERDICT_IOCTL {
-    uint64_t classify_id;
-    uint32_t action; /* 0=PERMIT, 1=BLOCK, 2=REDIRECT */
-    uint32_t target_proxy_pid;
-    uint8_t  redirect_addr[28];
-    uint32_t reserved;
-} OFG_VERDICT_IOCTL;
-
-typedef struct _OFG_QUERY_PROC_REQ {
-    uint32_t pid;
-    uint32_t reserved;
-} OFG_QUERY_PROC_REQ;
-
-typedef struct _OFG_QUERY_PROC_RESP {
-    uint32_t found;
-    uint32_t path_chars;
-    uint16_t nt_path[260];
-} OFG_QUERY_PROC_RESP;
-
 typedef struct _OFG_UDP_ENDPOINT {
     LIST_ENTRY list_entry;
     uint64_t   endpoint_id;
@@ -104,18 +87,6 @@ typedef struct _OFG_UDP_ENDPOINT {
     uint16_t   reserved;
     uint8_t    local_addr[28];
 } OFG_UDP_ENDPOINT;
-
-typedef struct _OFG_UDP_INJECT_IOCTL {
-    uint64_t endpoint_id;
-    UINT64   endpoint_handle;
-    uint32_t interface_index;
-    uint32_t sub_interface_index;
-    uint16_t ip_family;
-    uint16_t reserved;
-    uint32_t payload_len;
-    uint8_t  remote_addr[28];
-    uint8_t  payload[1];
-} OFG_UDP_INJECT_IOCTL;
 
 typedef struct _OFG_GLOBALS {
     WDFDRIVER          driver;
@@ -127,15 +98,14 @@ typedef struct _OFG_GLOBALS {
     HANDLE             engine_handle;
     HANDLE             bfe_sub_handle;
     HANDLE             redirect_handle;
-    HANDLE             udp_inject_handle;
-    NDIS_HANDLE        nbl_pool;
+
+    /* Serialises BFE registration / teardown (DriverEntry, BFE state callback, unload). PASSIVE only. */
+    KMUTEX             bfe_mutex;
+    volatile LONG      wfp_registered;              /* 1 once the BFE transaction committed */
+    volatile LONG      callout_unregister_failures; /* unregister still busy after retries */
 
     UINT32             callout_connect_v4;
     UINT32             callout_connect_v6;
-    UINT32             callout_flow_v4;
-    UINT32             callout_flow_v6;
-    UINT32             callout_closure_v4;
-    UINT32             callout_closure_v6;
     UINT32             callout_udp_assign_v4;
     UINT32             callout_udp_assign_v6;
     UINT32             callout_udp_release_v4;
@@ -187,10 +157,6 @@ extern const GUID OFG_PROVIDER_GUID;
 extern const GUID OFG_SUBLAYER_GUID;
 extern const GUID OFG_CALLOUT_CONNECT_V4_GUID;
 extern const GUID OFG_CALLOUT_CONNECT_V6_GUID;
-extern const GUID OFG_CALLOUT_FLOW_V4_GUID;
-extern const GUID OFG_CALLOUT_FLOW_V6_GUID;
-extern const GUID OFG_CALLOUT_CLOSURE_V4_GUID;
-extern const GUID OFG_CALLOUT_CLOSURE_V6_GUID;
 extern const GUID OFG_CALLOUT_UDP_ASSIGN_V4_GUID;
 extern const GUID OFG_CALLOUT_UDP_ASSIGN_V6_GUID;
 extern const GUID OFG_CALLOUT_UDP_RELEASE_V4_GUID;
@@ -231,24 +197,6 @@ VOID NTAPI OfgClassifyConnectRedirect(
     _In_ UINT64 flowContext,
     _Inout_ FWPS_CLASSIFY_OUT0* classifyOut);
 
-VOID NTAPI OfgClassifyFlowEstablished(
-    _In_ const FWPS_INCOMING_VALUES0* inFixedValues,
-    _In_ const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
-    _Inout_opt_ void* layerData,
-    _In_opt_ const void* classifyContext,
-    _In_ const FWPS_FILTER1* filter,
-    _In_ UINT64 flowContext,
-    _Inout_ FWPS_CLASSIFY_OUT0* classifyOut);
-
-VOID NTAPI OfgClassifyEndpointClosure(
-    _In_ const FWPS_INCOMING_VALUES0* inFixedValues,
-    _In_ const FWPS_INCOMING_METADATA_VALUES0* inMetaValues,
-    _Inout_opt_ void* layerData,
-    _In_opt_ const void* classifyContext,
-    _In_ const FWPS_FILTER1* filter,
-    _In_ UINT64 flowContext,
-    _Inout_ FWPS_CLASSIFY_OUT0* classifyOut);
-
 NTSTATUS NTAPI OfgCalloutNotify(
     _In_ FWPS_CALLOUT_NOTIFY_TYPE notifyType,
     _In_ const GUID* filterKey,
@@ -262,11 +210,9 @@ VOID     OfgEnqueueEvent(_In_ const OFG_EVENT_RECORD* rec);
 VOID     OfgPumpEventsToWaitingIrp(VOID);
 VOID     OfgClearQueuedEvents(VOID);
 
-/* UDP Datagram callouts & transport injection */
+/* UDP observation callouts (no packet injection) */
 VOID     OfgUdpClearEndpoints(VOID);
-NTSTATUS OfgUdpSubsystemInit(VOID);
 VOID     OfgUdpSubsystemCleanup(VOID);
-NTSTATUS OfgUdpInjectPacket(_In_ const OFG_UDP_INJECT_IOCTL* req, _In_ BOOLEAN is_inbound);
 
 VOID NTAPI OfgClassifyUdpResourceAssign(
     _In_ const FWPS_INCOMING_VALUES0* inFixedValues,
@@ -295,7 +241,7 @@ VOID NTAPI OfgClassifyDatagramData(
     _In_ UINT64 flowContext,
     _Inout_ FWPS_CLASSIFY_OUT0* classifyOut);
 
-/* 25ms WDFTIMER Watchdog */
+/* 25 ms WDFTIMER watchdog */
 NTSTATUS OfgWatchdogInit(_In_ WDFDEVICE device);
 VOID     OfgWatchdogTouch(VOID);
 
