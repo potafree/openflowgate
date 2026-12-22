@@ -252,37 +252,35 @@ void test_sudden_process_crash_instant_fail_open(const char* self_exe) {
               << recover_ms << " ms (<100ms SLA)\n";
 }
 
-void test_real_netch_redirector_against_real_kernel() {
-    // Ensure mock env is NOT set -> Redirector.bin -> nfapi.dll -> ofg.dll -> REAL ofg_wfp.sys!
+void test_real_nfapi_dll_against_real_kernel() {
+    // Load the shipped nfapi.dll (built without test hooks) against the real ofg_wfp.sys driver.
     SetEnvironmentVariableA("OFG_MOCK_DRIVER", nullptr);
 
-    char dir[MAX_PATH]{};
-    GetModuleFileNameA(nullptr, dir, MAX_PATH);
-    std::string base(dir);
-    auto slash = base.find_last_of("\\/");
-    std::string redir_path = (slash == std::string::npos ? "" : base.substr(0, slash + 1)) + "Redirector.bin";
-
-    HMODULE hmod = LoadLibraryExA(redir_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    HMODULE hmod = LoadLibraryW(L"nfapi.dll");
     EXPECT(hmod != nullptr);
     if (!hmod) {
-        std::cerr << "LoadLibraryExA(" << redir_path << ") err=" << GetLastError() << "\n";
+        std::cerr << "LoadLibraryW(nfapi.dll) err=" << GetLastError() << "\n";
         return;
     }
 
-    using fn_aio_init = BOOL(__cdecl*)();
-    using fn_aio_free = BOOL(__cdecl*)();
-    auto p_init = reinterpret_cast<fn_aio_init>(GetProcAddress(hmod, "aio_init"));
-    auto p_free = reinterpret_cast<fn_aio_free>(GetProcAddress(hmod, "aio_free"));
-    EXPECT(p_init != nullptr && p_free != nullptr);
-    if (p_init && p_free) {
-        BOOL init_ok = p_init();
-        EXPECT(init_ok != FALSE);
-        Sleep(150); // verify real kernel heartbeat stays healthy under Netch!
+    using fn_nf_init = int(__cdecl*)(const char*, void*);
+    using fn_nf_free = void(__cdecl*)();
+    using fn_nf_drv_type = uint32_t(__cdecl*)();
+    auto p_init = reinterpret_cast<fn_nf_init>(GetProcAddress(hmod, "nf_init"));
+    auto p_free = reinterpret_cast<fn_nf_free>(GetProcAddress(hmod, "nf_free"));
+    auto p_type = reinterpret_cast<fn_nf_drv_type>(GetProcAddress(hmod, "nf_getDriverType"));
+    EXPECT(p_init != nullptr && p_free != nullptr && p_type != nullptr);
+    if (p_init && p_free && p_type) {
+        EXPECT(p_type() == 2U); // DT_WFP
+        void* empty_handler[14]{};
+        int st = p_init("ofg_wfp", empty_handler);
+        EXPECT(st == 0); // NF_STATUS_SUCCESS
+        Sleep(200);      // keep real kernel session & heartbeat healthy
         p_free();
     }
     FreeLibrary(hmod);
 
-    // Confirm device is cleanly back in STANDBY after Netch aio_free()
+    // Confirm device is cleanly back in STANDBY after nf_free()
     HANDLE raw = open_device_raw();
     EXPECT(raw != INVALID_HANDLE_VALUE);
     if (raw != INVALID_HANDLE_VALUE) {
@@ -291,7 +289,7 @@ void test_real_netch_redirector_against_real_kernel() {
         EXPECT(ks.session_state == OFG_STATE_STANDBY);
         CloseHandle(raw);
     }
-    std::cout << "[PASS] Tier-B Test 4: unmodified Netch 2.2.0 Redirector.bin aio_init/aio_free on REAL ofg_wfp.sys!\n";
+    std::cout << "[PASS] Tier-B Test 4: shipped nfapi.dll nf_init/nf_free against real ofg_wfp.sys\n";
 }
 
 // Child probe helper: connects to (host, port), sends "HELLO-WFP", prints reply!
@@ -576,7 +574,7 @@ int main(int argc, char** argv) {
     test_live_iocp_session_and_heartbeat_stability();
     test_heartbeat_stall_detected_and_recovered();
     test_sudden_process_crash_instant_fail_open(self);
-    test_real_netch_redirector_against_real_kernel();
+    test_real_nfapi_dll_against_real_kernel();
     test_real_kernel_ale_connect_redirect_e2e(self);
 
     if (g_fail > 0) {

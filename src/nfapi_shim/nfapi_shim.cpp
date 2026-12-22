@@ -218,8 +218,12 @@ NF_STATUS NFAPI_CC nf_init(const char* driverName, PNF_EventHandler pHandler) {
     }
     if (old) ofg_session_close(old);
 
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_handler = *pHandler;
+    uint32_t workers = 1;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_handler = *pHandler;
+        workers = g_worker_threads;
+    }
 
     ofg_session_opts_t opts{};
     opts.abi_version = OFG_ABI_VERSION;
@@ -227,7 +231,7 @@ NF_STATUS NFAPI_CC nf_init(const char* driverName, PNF_EventHandler pHandler) {
     if (env_mock_enabled()) opts.flags |= OFG_SESSION_FLAG_MOCK;
     opts.heartbeat_timeout_ms = 1000;
     opts.verdict_timeout_ms = 50;
-    opts.worker_threads = g_worker_threads;
+    opts.worker_threads = workers;
     opts.service_name = route_service_name(driverName);
 
     ofg_callbacks_t cbs{};
@@ -241,8 +245,18 @@ NF_STATUS NFAPI_CC nf_init(const char* driverName, PNF_EventHandler pHandler) {
     cbs.on_udp_send = shim_on_udp_send;
     cbs.on_udp_receive = shim_on_udp_receive;
 
-    ofg_status_t st = ofg_session_open(&opts, &cbs, nullptr, &g_handle);
-    return map_status(st);
+    ofg_handle_t new_handle = nullptr;
+    ofg_status_t st = ofg_session_open(&opts, &cbs, nullptr, &new_handle);
+    if (st != OFG_OK) return map_status(st);
+
+    ofg_handle_t superseded = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        superseded = g_handle;
+        g_handle = new_handle;
+    }
+    if (superseded) ofg_session_close(superseded);
+    return NF_STATUS_SUCCESS;
 }
 
 void NFAPI_CC nf_free(void) {
