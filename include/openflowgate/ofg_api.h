@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
 #include "openflowgate/ofg_version.h"
@@ -19,10 +20,12 @@ typedef enum ofg_status_e {
     OFG_ERR_PERMISSION_DENIED  = -4,
     OFG_ERR_ENDPOINT_NOT_FOUND = -5,
     OFG_ERR_VERSION_MISMATCH   = -6,
-    OFG_ERR_IO                 = -7
+    OFG_ERR_IO                 = -7,
+    OFG_ERR_NOT_SUPPORTED      = -8
 } ofg_status_t;
 
-/* Capability bitmask returned by ofg_get_capabilities */
+/* Capability bitmask returned by ofg_get_capabilities. Only features that are
+ * implemented against the real kernel session are reported. */
 #define OFG_CAP_MATCH_PROC_PATH    (1ULL << 0)
 #define OFG_CAP_MATCH_PACKAGE_ID   (1ULL << 1)
 #define OFG_CAP_MATCH_UID_GID      (1ULL << 2)
@@ -49,6 +52,8 @@ typedef enum ofg_status_e {
 #define OFG_SESSION_FLAG_SYNC_VERDICT (1U << 1)
 #define OFG_SESSION_FLAG_FAST_REDIRECT (1U << 0)
 #define OFG_SESSION_FLAG_UDP_DATAGRAM  (1U << 2)
+/* Intercept every user instead of only the calling user. Off by default (fail closed). */
+#define OFG_SESSION_FLAG_ALL_USERS     (1U << 3)
 
 typedef struct ofg_session_opts_s {
     uint32_t abi_version;

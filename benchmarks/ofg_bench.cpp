@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/iocp_proxy.h"
 #include "core/proc_cache.h"
 
@@ -617,8 +618,8 @@ int main(int argc, char** argv) {
 
     for (int n : levels) {
         auto r_thr = run_isolated_proxy_bench(self_path, "--mode=threaded", "Threaded (Netch-style)", echo.port(), n, kPayload);
-        auto r_iocp1 = run_isolated_proxy_bench(self_path, "--mode=iocp", "OFG ZeroBuf-IOCP (1T)", echo.port(), n, kPayload);
-        auto r_iocp4 = run_isolated_proxy_bench(self_path, "--mode=iocp4", "OFG ZeroBuf-IOCP (4T)", echo.port(), n, kPayload);
+        auto r_iocp1 = run_isolated_proxy_bench(self_path, "--mode=iocp", "OFG IOCP relay (1T)", echo.port(), n, kPayload);
+        auto r_iocp4 = run_isolated_proxy_bench(self_path, "--mode=iocp4", "OFG IOCP relay (4T)", echo.port(), n, kPayload);
 
         for (const auto& r : {r_thr, r_iocp1, r_iocp4}) {
             std::printf("%-26s | %5d | %8.1f | %9.1f | %7.2f | %7.2f | %7.2f | %8.2f | %8.2f | %7u | %7.1f\n",
@@ -735,8 +736,8 @@ int main(int argc, char** argv) {
         if (ok_rpcs != kKeep * kRounds) ++failures;
     };
     run_keepalive_bench("--mode=threaded", "Threaded (Netch-style)");
-    run_keepalive_bench("--mode=iocp", "OFG ZeroBuf-IOCP (1T)");
-    run_keepalive_bench("--mode=iocp4", "OFG ZeroBuf-IOCP (4T)");
+    run_keepalive_bench("--mode=iocp", "OFG IOCP relay (1T)");
+    run_keepalive_bench("--mode=iocp4", "OFG IOCP relay (4T)");
 
     echo.stop();
     WSACleanup();

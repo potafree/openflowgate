@@ -1,0 +1,43 @@
+# Build output
+build/
+build-*/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+*.obj
+*.o
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.dll
+*.exe
+*.sys
+*.cat
+*.cab
+*.zip
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.vcxproj.filters
+
+# Driver build products and signing material
+*.pfx
+*.p12
+*.snk
+*.cer
+*.hlkx
+*.tmp
+x64/
+ARM64/
+Debug/
+Release/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

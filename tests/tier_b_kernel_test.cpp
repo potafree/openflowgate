@@ -1,15 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // OpenFlowGate Tier-B Real Kernel Driver Verification Suite
 // Runs ONLY inside an isolated Test-Signing Hyper-V VM (NEVER on the host!).
 //
 // Proves against a live loaded ofg_wfp.sys under Driver Verifier (0x0209BB):
 //   1. IOCTL_OFG_GET_VERSION & IOCTL_OFG_GET_STATS on real \\.\OpenFlowGate
 //   2. Live ofg_session_open (non-mock kernel-wfp mode) via native 1-thread IOCP
-//      Win32KernelTransport stays ACTIVE > 400ms (proving 30ms heartbeat works)
-//   3. Heartbeat starvation -> kernel 25ms WDFTIMER flips to OFG_STATE_FAIL_OPEN in <150ms
+//      Win32KernelTransport stays ACTIVE well beyond the watchdog timeout (dedicated heartbeat thread)
+//   3. Heartbeat starvation -> the kernel watchdog flips to OFG_STATE_FAIL_OPEN, and the
+//      userland transport detects it and recovers via reopen()
 //   4. Sudden TerminateProcess() crash -> EvtFileCleanup flips kernel out of ACTIVE in <10ms
 //   5. Unmodified Netch 2.2.0 Redirector.bin aio_init() against REAL kernel ofg_wfp.sys!
 
 #include "core/iocp_proxy.h"
+#include "core/win32_transport.h"
 #include "openflowgate/ofg_api.h"
 #include "windows/ofg_ioctl.h"
 
@@ -66,8 +69,8 @@ bool query_stats_raw(HANDLE h, OFG_KERNEL_STATS& st) {
 int run_crash_victim() {
     ofg_session_opts_t opts{};
     opts.abi_version = OFG_ABI_VERSION;
-    opts.flags = OFG_SESSION_FLAG_SYNC_VERDICT | OFG_SESSION_FLAG_UDP_DATAGRAM; // REAL KERNEL (no MOCK!)
-    opts.heartbeat_timeout_ms = 90;
+    opts.flags = OFG_SESSION_FLAG_SYNC_VERDICT | OFG_SESSION_FLAG_UDP_DATAGRAM; // real kernel, no MOCK
+    opts.heartbeat_timeout_ms = 1000;
     opts.verdict_timeout_ms = 50;
     opts.service_name = "ofg_wfp";
 
@@ -102,11 +105,13 @@ void test_raw_version_and_watchdog_fail_open() {
     EXPECT(query_stats_raw(h, st));
     EXPECT(st.session_state == OFG_STATE_STANDBY);
 
-    // Start session with 90ms heartbeat watchdog, do NOT send heartbeats!
+    // Start a session restricted to the current user's SID (an empty SID is rejected unless
+    // OFG_MODE_FLAG_ALLOW_ALL_USERS is passed explicitly), with a short watchdog and NO heartbeats.
     OFG_SESSION_CONFIG cfg{};
     cfg.abi_version = OFG_ABI_VERSION;
     cfg.heartbeat_timeout_ms = 90;
     cfg.verdict_timeout_ms = 50;
+    EXPECT(ofg::query_current_process_user_sid(cfg.target_user_sid, cfg.target_user_sid_len));
     EXPECT(DeviceIoControl(h, IOCTL_OFG_SESSION_START, &cfg, sizeof(cfg), nullptr, 0, &bytes, nullptr) != FALSE);
     EXPECT(query_stats_raw(h, st));
     EXPECT(st.session_state == OFG_STATE_ACTIVE);
@@ -125,7 +130,7 @@ void test_live_iocp_session_and_heartbeat_stability() {
     ofg_session_opts_t opts{};
     opts.abi_version = OFG_ABI_VERSION;
     opts.flags = OFG_SESSION_FLAG_SYNC_VERDICT | OFG_SESSION_FLAG_UDP_DATAGRAM;
-    opts.heartbeat_timeout_ms = 90;
+    opts.heartbeat_timeout_ms = 200;
     opts.verdict_timeout_ms = 50;
     opts.service_name = "ofg_wfp";
 
@@ -134,8 +139,8 @@ void test_live_iocp_session_and_heartbeat_stability() {
     EXPECT(st == OFG_OK && h != nullptr);
     if (st != OFG_OK || !h) return;
 
-    // Sleep 400ms (> 4x watchdog timeout) -> IOCP 30ms heartbeat must keep kernel ACTIVE!
-    Sleep(400);
+    // Sleep 1000 ms (5x the 200 ms watchdog timeout): the heartbeat thread must keep the kernel ACTIVE.
+    Sleep(1000);
 
     // Also test live process path query via ofg_process_query_path_w (uses (PID,CreateTime) cache!)
     uint16_t pbuf[260]{};
@@ -153,7 +158,42 @@ void test_live_iocp_session_and_heartbeat_stability() {
         EXPECT(ks.session_state == OFG_STATE_STANDBY);
         CloseHandle(raw);
     }
-    std::cout << "[PASS] Tier-B Test 2: live kernel-wfp IOCP session stayed ACTIVE >400ms + clean close\n";
+    std::cout << "[PASS] Tier-B Test 2: live kernel-wfp IOCP session stayed ACTIVE for 5x the watchdog timeout + clean close\n";
+}
+
+// Stalls the heartbeat until the kernel watchdog flips to FAIL_OPEN, then verifies that the
+// transport notices and that reopen() restores an ACTIVE session.
+void test_heartbeat_stall_detected_and_recovered() {
+    ofg::Win32KernelTransport tr;
+    OFG_SESSION_CONFIG cfg{};
+    cfg.abi_version = OFG_ABI_VERSION;
+    cfg.heartbeat_timeout_ms = 200;
+    cfg.verdict_timeout_ms = 50;
+    EXPECT(ofg::query_current_process_user_sid(cfg.target_user_sid, cfg.target_user_sid_len));
+    ofg_callbacks_t cbs{};
+    EXPECT(tr.open(cfg, cbs, nullptr) == OFG_OK);
+    EXPECT(!tr.session_lost());
+
+    tr.set_heartbeat_paused_for_test(true);
+    bool detected = false;
+    for (int i = 0; i < 40 && !detected; ++i) {
+        Sleep(50);
+        detected = tr.session_lost();
+    }
+    EXPECT(detected);
+    OFG_KERNEL_STATS ks{};
+    EXPECT(tr.get_stats(&ks) == OFG_OK);
+    EXPECT(ks.session_state == OFG_STATE_FAIL_OPEN);
+
+    tr.set_heartbeat_paused_for_test(false);
+    EXPECT(tr.reopen() == OFG_OK);
+    EXPECT(!tr.session_lost());
+    Sleep(600);
+    EXPECT(tr.get_stats(&ks) == OFG_OK);
+    EXPECT(ks.session_state == OFG_STATE_ACTIVE);
+    EXPECT(!tr.session_lost());
+    tr.close();
+    std::cout << "[PASS] Tier-B Test 2b: heartbeat stall -> FAIL_OPEN detected -> reopen() restored ACTIVE\n";
 }
 
 void test_sudden_process_crash_instant_fail_open(const char* self_exe) {
@@ -387,7 +427,7 @@ void test_real_kernel_ale_connect_redirect_e2e(const char* self_exe) {
         }
     });
 
-    // 3. Start OpenFlowGate ZeroBuf-IOCP proxy reading REAL kernel SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT!
+    // 3. Start OpenFlowGate IOCP relay reading REAL kernel SIO_QUERY_WFP_CONNECTION_REDIRECT_CONTEXT!
     ofg::IocpProxyEngine iocp_proxy;
     ofg::IocpProxyConfig pcfg{};
     pcfg.listen_host = "127.0.0.1";
@@ -444,7 +484,7 @@ void test_real_kernel_ale_connect_redirect_e2e(const char* self_exe) {
     opts.flags = OFG_SESSION_FLAG_SYNC_VERDICT;
     opts.target_proxy_pid = cb_ctx.self_pid;
     opts.local_tcp_v4_port = iocp_port;
-    opts.heartbeat_timeout_ms = 90;
+    opts.heartbeat_timeout_ms = 1000;
     opts.verdict_timeout_ms = 50;
     opts.service_name = "ofg_wfp";
 
@@ -534,6 +574,7 @@ int main(int argc, char** argv) {
 
     test_raw_version_and_watchdog_fail_open();
     test_live_iocp_session_and_heartbeat_stability();
+    test_heartbeat_stall_detected_and_recovered();
     test_sudden_process_crash_instant_fail_open(self);
     test_real_netch_redirector_against_real_kernel();
     test_real_kernel_ale_connect_redirect_e2e(self);

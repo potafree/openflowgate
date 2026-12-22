@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/proc_cache.h"
 
 #ifdef _WIN32
@@ -89,7 +90,7 @@ bool ProcPathCache::lookup_exact(uint32_t pid, uint64_t create_time_100ns, uint1
                 std::memcpy(out_utf16, e.path_utf16, copy_n * sizeof(uint16_t));
             }
             out_utf16[copy_n] = 0;
-            // P1-CACHE-03: refresh LRU clock atomically on shared read hit!
+            // refresh LRU clock atomically on shared read hit!
             e.last_use.store(impl_->clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
             lk.unlock_shared();
             impl_->hits.fetch_add(1, std::memory_order_relaxed);
@@ -115,7 +116,7 @@ void ProcPathCache::insert(uint32_t pid, uint64_t create_time_100ns, const uint1
 
     lk.lock_exclusive();
     auto& set = impl_->sets[idx];
-    // P1-CACHE-03: Pass 1 scans ALL ways for an existing entry with the same PID
+    // Pass 1 scans ALL ways for an existing entry with the same PID
     // (guaranteeing 0 duplicate PID rows even if an earlier way was invalidated!).
     size_t victim = kWays;
     for (size_t w = 0; w < kWays; ++w) {
@@ -181,7 +182,8 @@ void ProcPathCache::clear() {
     for (size_t s = kNumStripes; s > 0; --s) impl_->locks[s - 1].unlock_exclusive();
 }
 
-bool ProcPathCache::query_live_pid(uint32_t pid, uint16_t* out_utf16, uint32_t buf_chars) {
+bool ProcPathCache::query_live_pid(uint32_t pid, uint16_t* out_utf16, uint32_t buf_chars,
+                                   uint64_t expected_create_time_100ns) {
 #ifdef _WIN32
     if (pid == 0 || !out_utf16 || buf_chars == 0) return false;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -190,6 +192,10 @@ bool ProcPathCache::query_live_pid(uint32_t pid, uint16_t* out_utf16, uint32_t b
     FILETIME ft_create{}, ft_exit{}, ft_kernel{}, ft_user{};
     BOOL tok = GetProcessTimes(h, &ft_create, &ft_exit, &ft_kernel, &ft_user);
     uint64_t ct = (static_cast<uint64_t>(ft_create.dwHighDateTime) << 32) | ft_create.dwLowDateTime;
+    if (expected_create_time_100ns != 0 && (!tok || ct != expected_create_time_100ns)) {
+        CloseHandle(h);
+        return false; // PID was reused by a different process
+    }
     if (tok && ct != 0 && lookup_exact(pid, ct, out_utf16, buf_chars)) {
         CloseHandle(h);
         return true;
@@ -209,7 +215,7 @@ bool ProcPathCache::query_live_pid(uint32_t pid, uint16_t* out_utf16, uint32_t b
     out_utf16[copy_n] = 0;
     return true;
 #else
-    (void)pid; (void)out_utf16; (void)buf_chars;
+    (void)pid; (void)out_utf16; (void)buf_chars; (void)expected_create_time_100ns;
     return false;
 #endif
 }

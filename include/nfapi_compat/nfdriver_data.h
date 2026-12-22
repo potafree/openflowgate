@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 /* Clean-room binary-compatible NetFilter SDK data layout (#pragma pack(1)) */

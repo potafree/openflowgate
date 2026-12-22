@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/mock_driver.h"
 #include "core/proc_cache.h"
 #include "core/win32_transport.h"
@@ -232,7 +233,7 @@ MockVerdictOutcome MockKernelDriver::simulate_tcp_connect(
             state_ = OFG_STATE_FAIL_OPEN;
             return MockVerdictOutcome{OFG_VERDICT_PERMIT, 0, {}, false};
         }
-        // Exempt PIDs (ofg-service, laclune-core) immediately PERMIT
+        // Exempt PIDs (the service process and its owning client) immediately PERMIT
         for (uint32_t i = 0; i < std::min<uint32_t>(cfg_.exempt_pid_count, 16U); ++i) {
             if (cfg_.exempt_pids[i].pid == pid) {
                 return MockVerdictOutcome{OFG_VERDICT_PERMIT, 0, {}, false};
@@ -275,7 +276,7 @@ MockVerdictOutcome MockKernelDriver::simulate_tcp_connect(
         verdict_timeout = cfg_.verdict_timeout_ms;
     }
 
-    // MA-02: if user callback blocks longer than verdict_timeout_ms, kernel auto-PERMITs
+    // if user callback blocks longer than verdict_timeout_ms, kernel auto-PERMITs
     // and removes the pending entry BEFORE late verdict arrives.
     if (simulated_callback_delay_ms > verdict_timeout) {
         {
@@ -428,12 +429,10 @@ extern "C" {
 
 ofg_status_t OFG_CC ofg_get_capabilities(uint64_t* out_caps, uint32_t* out_abi_version) {
     if (out_caps) {
+        // Only report what the real kernel-backed session implements through this C ABI.
+        // Package-id matching, unconnected-UDP interception and C-ABI rule installation are not implemented.
         *out_caps = OFG_CAP_MATCH_PROC_PATH |
-                    OFG_CAP_MATCH_PACKAGE_ID |
-                    OFG_CAP_CHILD_INHERIT |
-                    OFG_CAP_TCP_FAST_REDIRECT |
-                    OFG_CAP_TCP_SYNC_VERDICT |
-                    OFG_CAP_UDP_UNCONNECTED;
+                    OFG_CAP_TCP_SYNC_VERDICT;
     }
     if (out_abi_version) {
         *out_abi_version = OFG_ABI_VERSION;
@@ -444,12 +443,13 @@ ofg_status_t OFG_CC ofg_get_capabilities(uint64_t* out_caps, uint32_t* out_abi_v
 ofg_status_t OFG_CC ofg_driver_install(const char* service_name, const char* driver_sys_path) {
     if (!service_name || !service_name[0]) return OFG_ERR_INVALID_ARG;
     (void)driver_sys_path;
-    return OFG_OK;
+    // Driver installation is performed by the signed INF package (pnputil / installer), not by this library.
+    return OFG_ERR_NOT_SUPPORTED;
 }
 
 ofg_status_t OFG_CC ofg_driver_uninstall(const char* service_name) {
     if (!service_name || !service_name[0]) return OFG_ERR_INVALID_ARG;
-    return OFG_OK;
+    return OFG_ERR_NOT_SUPPORTED;
 }
 
 ofg_status_t OFG_CC ofg_session_open(const ofg_session_opts_t* opts,
@@ -461,7 +461,9 @@ ofg_status_t OFG_CC ofg_session_open(const ofg_session_opts_t* opts,
 
     OFG_SESSION_CONFIG cfg{};
     cfg.abi_version = opts->abi_version;
-    cfg.mode_flags = opts->flags;
+    const bool all_users = (opts->flags & OFG_SESSION_FLAG_ALL_USERS) != 0;
+    cfg.mode_flags = opts->flags & ~OFG_SESSION_FLAG_ALL_USERS;
+    if (all_users) cfg.mode_flags |= OFG_MODE_FLAG_ALLOW_ALL_USERS;
     cfg.target_proxy_pid = opts->target_proxy_pid;
     cfg.heartbeat_timeout_ms = opts->heartbeat_timeout_ms;
     cfg.verdict_timeout_ms = opts->verdict_timeout_ms;
@@ -476,6 +478,12 @@ ofg_status_t OFG_CC ofg_session_open(const ofg_session_opts_t* opts,
     bool is_mock = (opts->flags & OFG_SESSION_FLAG_MOCK) != 0;
     if (!is_mock) {
 #if defined(_WIN32)
+        if (!all_users) {
+            // Default to the calling user's SID; refuse to open if it cannot be determined.
+            if (!ofg::query_current_process_user_sid(cfg.target_user_sid, cfg.target_user_sid_len)) {
+                return OFG_ERR_PERMISSION_DENIED;
+            }
+        }
         auto transport = std::make_unique<ofg::Win32KernelTransport>();
         ofg_callbacks_t cb_copy{};
         if (cbs) cb_copy = *cbs;
@@ -523,6 +531,7 @@ ofg_status_t OFG_CC ofg_session_close(ofg_handle_t h) {
 
 ofg_status_t OFG_CC ofg_rules_replace(ofg_handle_t h, const ofg_rule_t* rules, size_t count) {
     if (!h || (!rules && count > 0)) return OFG_ERR_INVALID_ARG;
+    if (!h->use_mock) return OFG_ERR_NOT_SUPPORTED;
     std::vector<ofg_rule_t> vec;
     if (count > 0) vec.assign(rules, rules + count);
     ofg::global_mock_driver().replace_rules(vec);
@@ -531,19 +540,22 @@ ofg_status_t OFG_CC ofg_rules_replace(ofg_handle_t h, const ofg_rule_t* rules, s
 
 ofg_status_t OFG_CC ofg_rules_append(ofg_handle_t h, const ofg_rule_t* rule, int32_t to_head) {
     if (!h || !rule) return OFG_ERR_INVALID_ARG;
+    if (!h->use_mock) return OFG_ERR_NOT_SUPPORTED;
     ofg::global_mock_driver().append_rule(*rule, to_head != 0);
     return OFG_OK;
 }
 
 ofg_status_t OFG_CC ofg_rules_clear(ofg_handle_t h) {
     if (!h) return OFG_ERR_INVALID_ARG;
+    if (!h->use_mock) return OFG_ERR_NOT_SUPPORTED;
     ofg::global_mock_driver().clear_rules();
     return OFG_OK;
 }
 
 ofg_status_t OFG_CC ofg_verdict_submit(ofg_handle_t h, uint64_t classify_id, const ofg_verdict_t* verdict) {
     if (!h || !verdict) return OFG_ERR_INVALID_ARG;
-    if (!h->use_mock && h->win32_transport) {
+    if (!h->use_mock) {
+        if (!h->win32_transport) return OFG_ERR_NOT_INITIALIZED;
         return h->win32_transport->submit_verdict(classify_id, *verdict);
     }
     return ofg::global_mock_driver().submit_verdict(classify_id, *verdict);
@@ -551,11 +563,13 @@ ofg_status_t OFG_CC ofg_verdict_submit(ofg_handle_t h, uint64_t classify_id, con
 
 ofg_status_t OFG_CC ofg_endpoint_disable_filtering(ofg_handle_t h, uint64_t endpoint_id, uint8_t protocol) {
     if (!h) return OFG_ERR_INVALID_ARG;
+    if (!h->use_mock) return OFG_ERR_NOT_SUPPORTED;
     return ofg::global_mock_driver().disable_filtering(endpoint_id, protocol);
 }
 
 ofg_status_t OFG_CC ofg_endpoint_get_info(ofg_handle_t h, uint64_t endpoint_id, uint8_t protocol, ofg_conn_info_t* out_info) {
     if (!h || !out_info) return OFG_ERR_INVALID_ARG;
+    if (!h->use_mock) return OFG_ERR_NOT_SUPPORTED;
     return ofg::global_mock_driver().get_endpoint_info(endpoint_id, protocol, out_info);
 }
 
@@ -566,6 +580,7 @@ ofg_status_t OFG_CC ofg_udp_inject_send(ofg_handle_t h,
                                         const uint8_t* data,
                                         size_t len) {
     if (!h) return OFG_ERR_INVALID_ARG;
+    if (!h->use_mock) return OFG_ERR_NOT_SUPPORTED;
     return ofg::global_mock_driver().udp_inject_send(endpoint_id, remote_sockaddr, addr_len, data, len);
 }
 
@@ -576,6 +591,7 @@ ofg_status_t OFG_CC ofg_udp_inject_recv(ofg_handle_t h,
                                         const uint8_t* data,
                                         size_t len) {
     if (!h) return OFG_ERR_INVALID_ARG;
+    if (!h->use_mock) return OFG_ERR_NOT_SUPPORTED;
     return ofg::global_mock_driver().udp_inject_recv(endpoint_id, remote_sockaddr, addr_len, data, len);
 }
 

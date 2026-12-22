@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 #include <atomic>
@@ -16,7 +17,7 @@ namespace ofg {
 //   - Userland path (legacy nf_getProcessNameW(pid) with PID only):
 //     lightweight PROCESS_QUERY_LIMITED_INFORMATION + GetProcessTimes verifies
 //     create_time_100ns and skips QueryFullProcessImageNameW on hit.
-//   - Fixed memory footprint: 256 sets x 4 ways = 1024 entries (~540 KiB, zero heap churn).
+//   - Fixed memory footprint: 256 sets x 4 ways = 1024 entries (about 2 MiB, no heap churn on the hot path).
 class ProcPathCache {
 public:
     static constexpr size_t kNumSets = 256;
@@ -52,7 +53,10 @@ public:
 
     // Userland-verified lookup for PID-only callers: verifies live process create_time
     // via GetProcessTimes before trusting the cache (100% immune to PID reuse).
-    bool query_live_pid(uint32_t pid, uint16_t* out_utf16, uint32_t buf_chars);
+    // When expected_create_time_100ns is non-zero, the live process must carry exactly that
+    // creation time; otherwise the PID was reused and the call fails instead of mis-attributing.
+    bool query_live_pid(uint32_t pid, uint16_t* out_utf16, uint32_t buf_chars,
+                        uint64_t expected_create_time_100ns = 0);
 
     Stats stats() const;
 
