@@ -1,0 +1,54 @@
+;
+; OpenFlowGate WFP Callout Driver (ofg_wfp.sys)
+; Non-PnP KMDF 1.31 (min 1.25) INF for Microsoft Partner Center Attestation / WHCP Submission
+; Copyright (c) potafree LLC. Licensed under GPL-3.0-or-later.
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = WFPCALLOUTS
+ClassGuid   = {57465043-616C-6C6F-7574-5F636C617373}
+Provider    = %ProviderName%
+CatalogFile = ofg_wfp.cat
+DriverVer   = 12/22/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+ofg_wfp.sys = 1,,
+
+[DefaultInstall.NTamd64]
+CopyFiles = OfgDriver.CopyFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = ofg_wfp,,OfgDriver.Service
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelFiles = OfgDriver.CopyFiles
+
+[DefaultUninstall.NTamd64.Services]
+DelService = ofg_wfp,0x200
+
+[OfgDriver.CopyFiles]
+ofg_wfp.sys,,,0x00000040
+
+[OfgDriver.Service]
+DisplayName   = %ServiceDisplayName%
+Description   = %ServiceDescription%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\ofg_wfp.sys
+Dependencies  = BFE
+
+[Strings]
+ProviderName       = "potafree LLC"
+DiskName           = "OpenFlowGate Driver Installation Disk"
+ServiceDisplayName = "OpenFlowGate WFP Callout Driver"
+ServiceDescription = "Clean-room fail-open WFP per-app split tunneling driver"

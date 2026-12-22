@@ -1,0 +1,35 @@
+name: OpenFlowGate Tier-A CI (Windows x64)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  windows-tier-a:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (MSVC x64)
+        run: cmake -S . -B build-msvc -A x64
+
+      - name: Build Release targets (/W4 /WX)
+        run: cmake --build build-msvc --config Release --parallel
+
+      - name: Run C17 ABI contract & Tier-A fault-injection / IOCP / ProcCache tests
+        run: |
+          .\build-msvc\Release\ofg_abi_c17_test.exe
+          .\build-msvc\Release\ofg_tier_a_tests.exe
+          .\build-msvc\Release\ofg_service.exe --self-check
+          ctest --test-dir build-msvc -C Release --output-on-failure
+
+      - name: Check clean-room & privacy hygiene
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path include\**\*, src\**\*, drivers\**\*, tests\**\* -Pattern 'ExAllocatePoolWithTag|ExAllocatePool\(' -ErrorAction SilentlyContinue
+          if ($hits) {
+            Write-Error "Forbidden non-NX pool allocator found: $hits"
+            exit 1
+          }
