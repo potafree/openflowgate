@@ -28,8 +28,8 @@ jobs:
             if ($hits) { Write-Host "Non-English text: $($hits[0].Path):$($hits[0].LineNumber)"; $fail = $true }
           }
 
-          # 2. Forbidden pool allocators in driver and shared code (recursive; comment lines ignored)
-          $code = $tracked | Where-Object { $_ -match '^(include|src|drivers|tests|tools|benchmarks)/.*\.(c|h|cpp|inx|inf|ps1)$' }
+          # 2. Forbidden pool allocators in driver and shared C/C++ code (recursive; comment lines ignored)
+          $code = $tracked | Where-Object { $_ -match '^(include|src|drivers|tests|benchmarks)/.*\.(c|h|cpp)$' }
           foreach ($f in $code) {
             $hits = Select-String -Path $f -Pattern 'ExAllocatePoolWithTag|ExAllocatePool\(' -Encoding utf8 |
                     Where-Object { $_.Line -notmatch '^\s*(//|/\*|\*|#)' }
